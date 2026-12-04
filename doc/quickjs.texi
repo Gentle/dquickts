@@ -1638,7 +1638,10 @@ same way (same host natives, same code run) write the same base bytes
 in any process, so a host can rebuild the base instead of storing it
 and only keep the deltas, as @code{qjs --drepl} does. The state of
 @code{Math.random()} is not part of a base: full snapshots and deltas
-save it, and a base read without a delta gets a fresh seed.
+save it, and a base read without a delta gets a fresh seed. Every
+context restored from the same full snapshot or delta therefore returns
+the same numbers: a host which restores many contexts from one snapshot
+gives each its own seed with @code{JS_SetRandomSeed()}.
 
 Loaded modules are saved with their bindings and their evaluation
 state, so a module graph can be hibernated in the middle of a top-level

@@ -511,3 +511,25 @@ fn repeated_restores_keep_one_context() {
     let (_rt, ctx) = read(&host, &state, None);
     assert_eq!(eval::<String>(&ctx, "`${n} ${c.inc()}`"), "5 6");
 }
+
+#[test]
+fn restored_contexts_share_the_random_state_until_seeded() {
+    let host = host();
+    let (_rt, ctx) = setup(&host);
+    eval::<f64>(&ctx, "Math.random()");
+    let state = write(&ctx, &host, SnapshotKind::Full);
+    let (_rt1, ctx1) = read(&host, &state, None);
+    let (_rt2, ctx2) = read(&host, &state, None);
+    let random = |ctx: &Context| eval::<f64>(ctx, "Math.random()");
+    assert_eq!(random(&ctx1), random(&ctx2));
+
+    ctx1.with(|ctx| ctx.set_random_seed(42));
+    ctx2.with(|ctx| ctx.set_random_seed(43));
+    let first = random(&ctx1);
+    assert_ne!(first, random(&ctx2));
+    ctx2.with(|ctx| ctx.set_random_seed(42));
+    assert_eq!(first, random(&ctx2));
+
+    ctx1.with(|ctx| ctx.set_random_seed(0));
+    assert_ne!(random(&ctx1), random(&ctx1));
+}
