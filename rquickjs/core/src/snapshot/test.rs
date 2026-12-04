@@ -511,3 +511,82 @@ fn repeated_restores_keep_one_context() {
     let (_rt, ctx) = read(&host, &state, None);
     assert_eq!(eval::<String>(&ctx, "`${n} ${c.inc()}`"), "5 6");
 }
+
+#[cfg(feature = "futures")]
+mod async_runtime {
+    use super::{host, LOOP, LOOP_RESULT};
+    use crate::{
+        prelude::Async, snapshot::SnapshotHost, AsyncContext, AsyncRuntime, Error, Function,
+        Promise, Result,
+    };
+    use std::{cell::Cell, rc::Rc, time::Duration};
+
+    /// The sync test host plus an async native.
+    fn async_host() -> SnapshotHost {
+        host().function("sleepDouble", |ctx| {
+            Function::new(
+                ctx.clone(),
+                Async(|n: i32| async move {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    Result::Ok(n * 2)
+                }),
+            )?
+            .with_name("sleepDouble")
+        })
+    }
+
+    async fn setup(host: &SnapshotHost) -> (AsyncRuntime, AsyncContext) {
+        let rt = AsyncRuntime::new().unwrap();
+        let ctx = AsyncContext::full(&rt).await.unwrap();
+        ctx.with(|ctx| -> Result<()> {
+            let natives = host.natives(&ctx)?;
+            let globals = ctx.globals();
+            globals.set("add", natives.function("add")?)?;
+            globals.set("sleepDouble", natives.function("sleepDouble")?)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        (rt, ctx)
+    }
+
+    #[tokio::test]
+    async fn suspend_and_resume_across_calls() {
+        let host = async_host();
+        let (rt, ctx) = setup(&host).await;
+        let armed = Rc::new(Cell::new(true));
+        let suspender = rt.suspender().await;
+        {
+            let armed = armed.clone();
+            rt.set_interrupt_handler(Some(Box::new(move || {
+                if armed.get() {
+                    suspender.request();
+                }
+                false
+            })))
+            .await;
+        }
+
+        let mut result = ctx.with(|ctx| ctx.eval::<i32, _>(LOOP)).await;
+        let mut suspensions = 0;
+        while let Err(Error::Suspended) = result {
+            suspensions += 1;
+            assert!(rt.is_suspended().await);
+            // async work runs while the execution is suspended
+            armed.set(false);
+            let other = ctx
+                .async_with(async |ctx| {
+                    let p: Promise = ctx.eval("sleepDouble(4)").unwrap();
+                    // promise jobs and async natives run while suspended
+                    p.into_future::<i32>().await.unwrap()
+                })
+                .await;
+            assert_eq!(other, 8);
+            armed.set(true);
+            result = ctx.with(|ctx| ctx.resume::<i32>()).await;
+        }
+        assert_eq!(result.unwrap(), LOOP_RESULT);
+        assert!(suspensions > 10, "{suspensions} suspensions");
+        assert!(!rt.is_suspended().await);
+    }
+}

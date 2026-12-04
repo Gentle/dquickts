@@ -194,7 +194,9 @@ where
 
         // Only bail on uncatchable exceptions (e.g. interrupt handler).
         // Regular pending exceptions are transient and don't prevent settlement.
-        if this.promise.ctx.has_exception() {
+        // The marker of a suspended execution stays pending until `resume()`: other code,
+        // promise jobs included, keeps running meanwhile.
+        if this.promise.ctx.has_exception() && !this.promise.ctx.has_suspend_marker() {
             if this.promise.ctx.has_uncatchable_exception() {
                 return Poll::Ready(Err(Error::Exception));
             }

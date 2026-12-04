@@ -51,6 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Function::call` with more than 4 arguments could panic when the argument count was under-estimated.
 - `TypedArray::len` no longer runs a user-defined `length` getter.
 - Checking whether a value is a class instance no longer clears an exception that was already pending.
+- `Promise::into_future` no longer fails while an execution is suspended: the suspension marker stays pending until `Ctx::resume`, and promise jobs and async Rust functions keep running in the meantime.
 
 ### Security
 
