@@ -191,6 +191,30 @@ impl AsyncRuntime {
         self.inner.lock().await.runtime.is_suspended()
     }
 
+    /// Rebuilds a snapshot written by [`Ctx::write_snapshot`](crate::Ctx::write_snapshot) in
+    /// this runtime, which must be empty: the async counterpart of
+    /// [`Runtime::read_snapshot`](crate::Runtime::read_snapshot).
+    ///
+    /// # Errors
+    /// [`Error::Snapshot`](crate::Error::Snapshot) if the snapshot is invalid, comes from
+    /// another build of the program, uses other natives, or if the runtime is not empty.
+    /// The runtime cannot be used after an error.
+    pub async fn read_snapshot(
+        &self,
+        host: &crate::snapshot::SnapshotHost,
+        base: &[u8],
+        delta: Option<&[u8]>,
+    ) -> Result<crate::snapshot::AsyncRestored> {
+        crate::snapshot::read_async(self, host, base, delta).await
+    }
+
+    /// Detaches the base of the delta snapshots (see
+    /// [`SnapshotKind::Base`](crate::snapshot::SnapshotKind::Base)): its objects can be
+    /// garbage collected again.
+    pub async fn drop_snapshot_base(&self) {
+        unsafe { qjs::JS_DropSnapshotBase(self.inner.lock().await.runtime.rt.as_ptr()) }
+    }
+
     /// Sets how TypeScript code compiled from now on compiles decorators (default
     /// [`Decorators::Standard`]).
     pub async fn set_decorators(&self, decorators: Decorators) {

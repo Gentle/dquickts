@@ -587,7 +587,8 @@ rquickjs it adds:
   continues it.
 - **`Ctx::write_snapshot()` and `Runtime::read_snapshot()`** write and read full, base or delta
   snapshots. A `SnapshotHost` registers the Rust functions and classes that a snapshot can
-  reference. Class instances are saved through the `Persist` trait.
+  reference. Class instances are saved through the `Persist` trait. With the `futures` feature,
+  `AsyncRuntime::read_snapshot()` restores into an async runtime.
 - **`SnapshotHost::builtins()`** gives scripts `snapshot()` and `restore(state, value)`, which
   work like `setjmp()`/`longjmp()` for the whole runtime.
 - **TypeScript**: `EvalOptions::typescript`, or files named `*.ts`/`*.mts`/`*.cts`. Set the

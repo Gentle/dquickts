@@ -362,6 +362,12 @@ impl<'js> Ctx<'js> {
         }
     }
 
+    /// Returns true if the pending exception is the marker of a suspended execution, which is
+    /// not an error: it stays pending until `resume()`.
+    pub(crate) fn has_suspend_marker(&self) -> bool {
+        unsafe { qjs::JS_IsSuspendException(self.ctx.as_ptr()) != 0 }
+    }
+
     /// Throws a JavaScript value as a new exception.
     /// Always returns `Error::Exception`;
     pub fn throw(&self, value: Value<'js>) -> Error {
