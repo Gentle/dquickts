@@ -516,8 +516,8 @@ fn repeated_restores_keep_one_context() {
 mod async_runtime {
     use super::{host, LOOP, LOOP_RESULT};
     use crate::{
-        prelude::Async, snapshot::SnapshotHost, AsyncContext, AsyncRuntime, Error, Function,
-        Promise, Result,
+        prelude::Async, snapshot::SnapshotHost, snapshot::SnapshotKind, AsyncContext, AsyncRuntime,
+        Error, Function, Promise, Result,
     };
     use std::{cell::Cell, rc::Rc, time::Duration};
 
@@ -548,6 +548,73 @@ mod async_runtime {
         .await
         .unwrap();
         (rt, ctx)
+    }
+
+    async fn read(
+        host: &SnapshotHost,
+        base: &[u8],
+        delta: Option<&[u8]>,
+    ) -> (AsyncRuntime, AsyncContext) {
+        let rt = AsyncRuntime::new().unwrap();
+        let restored = rt.read_snapshot(host, base, delta).await.unwrap();
+        assert_eq!(restored.contexts.len(), 1);
+        let ctx = restored.contexts[0].clone();
+        (rt, ctx)
+    }
+
+    async fn eval(ctx: &AsyncContext, src: &'static str) -> i32 {
+        ctx.with(|ctx| ctx.eval::<i32, _>(src)).await.unwrap()
+    }
+
+    async fn write(ctx: &AsyncContext, host: &SnapshotHost, kind: SnapshotKind) -> Vec<u8> {
+        ctx.with(|ctx| ctx.write_snapshot(host, kind, &[]))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn base_and_delta() {
+        let host = async_host();
+        let (_rt, ctx) = setup(&host).await;
+        eval(
+            &ctx,
+            "var total = 0; function step(n) { total = add(total, n); return total; }; 0",
+        )
+        .await;
+        let base = write(&ctx, &host, SnapshotKind::Base).await;
+        assert_eq!(eval(&ctx, "step(2)").await, 2);
+        let delta = write(&ctx, &host, SnapshotKind::Delta).await;
+
+        let (rt2, ctx2) = read(&host, &base, Some(&delta)).await;
+        assert_eq!(eval(&ctx2, "step(3)").await, 5);
+        // a delta written by the restored runtime is relative to the same base
+        let delta2 = write(&ctx2, &host, SnapshotKind::Delta).await;
+        rt2.drop_snapshot_base().await;
+        let (_rt3, ctx3) = read(&host, &base, Some(&delta2)).await;
+        assert_eq!(eval(&ctx3, "step(1)").await, 6);
+    }
+
+    #[tokio::test]
+    async fn pending_promises_and_async_natives_after_restore() {
+        let host = async_host();
+        let (_rt, ctx) = setup(&host).await;
+        eval(
+            &ctx,
+            "globalThis.gate = new Promise((r) => { globalThis.open = r; });
+             globalThis.result = (async () => (await sleepDouble(await gate)) + 1)(); 0",
+        )
+        .await;
+        let state = write(&ctx, &host, SnapshotKind::Full).await;
+
+        let (_rt2, ctx2) = read(&host, &state, None).await;
+        let value = ctx2
+            .async_with(async |ctx| {
+                ctx.eval::<(), _>("open(20)").unwrap();
+                let result: Promise = ctx.globals().get("result").unwrap();
+                result.into_future::<i32>().await.unwrap()
+            })
+            .await;
+        assert_eq!(value, 41);
     }
 
     #[tokio::test]
@@ -588,5 +655,30 @@ mod async_runtime {
         assert_eq!(result.unwrap(), LOOP_RESULT);
         assert!(suspensions > 10, "{suspensions} suspensions");
         assert!(!rt.is_suspended().await);
+    }
+
+    #[tokio::test]
+    async fn suspended_execution_moves_to_a_restored_runtime() {
+        let host = async_host();
+        let (rt, ctx) = setup(&host).await;
+        let suspender = rt.suspender().await;
+        rt.set_interrupt_handler(Some(Box::new(move || {
+            suspender.request();
+            false
+        })))
+        .await;
+        let state = ctx
+            .with(|ctx| {
+                assert!(matches!(ctx.eval::<i32, _>(LOOP), Err(Error::Suspended)));
+                ctx.write_snapshot(&host, SnapshotKind::Full, &[]).unwrap()
+            })
+            .await;
+
+        let (rt2, ctx2) = read(&host, &state, None).await;
+        assert!(rt2.is_suspended().await);
+        assert_eq!(
+            ctx2.with(|ctx| ctx.resume::<i32>()).await.unwrap(),
+            LOOP_RESULT
+        );
     }
 }
