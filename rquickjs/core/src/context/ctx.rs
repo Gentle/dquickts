@@ -348,6 +348,15 @@ impl<'js> Ctx<'js> {
         crate::snapshot::write(self, host, kind, roots)
     }
 
+    /// Sets the state of `Math.random()` in this context (`0` is replaced by `1`).
+    ///
+    /// A context restored from a full snapshot or a delta continues the sequence saved in the
+    /// snapshot, so every context restored from the same snapshot returns the same numbers until
+    /// it is given its own seed.
+    pub fn set_random_seed(&self, seed: u64) {
+        unsafe { qjs::JS_SetRandomSeed(self.ctx.as_ptr(), seed) }
+    }
+
     /// Returns true if there is a pending JavaScript exception.
     pub fn has_exception(&self) -> bool {
         unsafe { qjs::JS_HasException(self.ctx.as_ptr()) != 0 }

@@ -479,6 +479,12 @@ JS_BOOL JS_IsLiveObject(JSRuntime *rt, JSValueConst obj);
 
 JSContext *JS_NewContext(JSRuntime *rt);
 void __JS_FreeContext(JSContext *ctx);
+/* Set the state of Math.random() in 'ctx' (0 is replaced by 1: the
+   generator needs a non zero state). A context restored from a full
+   snapshot or a delta continues the sequence saved in the snapshot, so
+   that every context restored from the same snapshot returns the same
+   numbers until the host gives each one its own seed. */
+void JS_SetRandomSeed(JSContext *ctx, uint64_t seed);
 
 /* The context reference count is stored in the memory block header
    right before the JSContext, at the same place as the reference

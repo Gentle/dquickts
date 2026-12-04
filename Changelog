@@ -1,4 +1,7 @@
 unreleased:
+- JS_SetRandomSeed(): sets the state of Math.random() in a context, so
+  that a host can give each context restored from the same snapshot its
+  own sequence
 - JS_AbandonSuspended(): discards the suspended execution without
   running its catch/finally clauses or disposing its 'using' resources,
   so that a runtime restored from a snapshot holding a suspended call

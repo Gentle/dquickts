@@ -513,6 +513,9 @@ unsafe extern "C" {
     pub fn __JS_FreeContext(ctx: *mut JSContext);
 }
 unsafe extern "C" {
+    pub fn JS_SetRandomSeed(ctx: *mut JSContext, seed: u64);
+}
+unsafe extern "C" {
     pub fn JS_GetContextOpaque(ctx: *mut JSContext) -> *mut ::core::ffi::c_void;
 }
 unsafe extern "C" {
