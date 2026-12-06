@@ -287,6 +287,34 @@ pub async fn abandon(runtime: &AsyncRuntime) -> Result<()> {
     Ok(())
 }
 
+/// [`abandon`] for a runtime whose lock is free (no JS is running and nothing waits for it), as
+/// when its last user lets go of it: fails if the lock is taken.
+pub fn abandon_now(runtime: &AsyncRuntime) -> Result<()> {
+    let lock = runtime
+        .inner
+        .try_lock()
+        .ok_or_else(|| image_err("the runtime is in use"))?;
+    let rt = lock.runtime.rt.as_ptr();
+    unsafe {
+        region_of(rt)?;
+        JS_AbandonRuntime(rt);
+    }
+    Ok(())
+}
+
+/// The bytes of the region at `base` its allocator has handed out so far, freed ones included:
+/// what a reused region still has in use, at most.
+///
+/// # Safety
+/// `base` must be the base of a region that is mapped.
+pub unsafe fn region_used(base: usize) -> usize {
+    let state = &*(base as *const State);
+    if state.magic != MAGIC {
+        return 0;
+    }
+    state.top - base
+}
+
 /// The region a runtime made with a [`Region`] lives in, as `(base, used bytes, size)`.
 unsafe fn region_of(rt: *mut qjs::JSRuntime) -> Result<(usize, usize, usize)> {
     let base = rt as usize & !(REGION_ALIGN - 1);
