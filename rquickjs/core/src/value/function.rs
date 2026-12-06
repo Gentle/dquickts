@@ -53,7 +53,7 @@ impl<'js> Function<'js> {
     where
         F: IntoJsFunc<'js, P> + 'js,
     {
-        let cls = Class::instance_cell(ctx, ffi::JsFn::cell::<P>(f))?;
+        let cls = Class::instance_cell(ctx, ffi::JsFn::<F, P>::cell(f))?;
         debug_assert!(cls.is_function());
         Function(cls.into_inner()).with_length(F::param_requirements().min())
     }

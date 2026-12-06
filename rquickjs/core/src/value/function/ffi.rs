@@ -49,30 +49,34 @@ pub struct RustFunction<'js>(pub Box<dyn RustFunc<'js> + 'js>);
 /// from JavaScript neither goes through the dynamic dispatch of the [`RustFunction`] nor
 /// wraps the result in a [`Value`]. To everything else it is a `RustFunction`, which calls it
 /// through `call`.
-pub(crate) struct JsFn<'js, F> {
+///
+/// It is the size of `F`: the box of a function which captures nothing allocates nothing, so its
+/// cell holds no pointer out of the runtime's heap.
+pub(crate) struct JsFn<'js, F, P> {
     f: F,
-    /// `F::call` with the parameter check, for the dynamic dispatch of the `RustFunction`.
-    call: for<'a> fn(&F, Params<'a, 'js>) -> Result<Value<'js>>,
+    _marker: PhantomData<(fn(P), &'js ())>,
 }
 
-impl<'js, F> JsFn<'js, F> {
+impl<'js, F, P> JsFn<'js, F, P> {
     /// The cell of the class object of a function of `f`.
-    pub(crate) fn cell<P>(f: F) -> ClassCell<JsCell<'js, RustFunction<'js>>>
+    pub(crate) fn cell(f: F) -> ClassCell<JsCell<'js, RustFunction<'js>>>
     where
         F: IntoJsFunc<'js, P> + 'js,
     {
-        let func = JsFn {
+        let func: Box<dyn RustFunc<'js> + '_> = Box::new(JsFn {
             f,
-            call: Self::call_value::<P>,
-        };
+            _marker: PhantomData,
+        });
+        // SAFETY: `P` is only a marker, a `JsFn` holds nothing but its `F`, which lives for 'js
+        let func: Box<dyn RustFunc<'js> + 'js> = unsafe { core::mem::transmute(func) };
         ClassCell {
             v_table: &<CallMarker<F, P> as HasCall>::V_TABLE,
-            data: JsCell::new(RustFunction(Box::new(func))),
+            data: JsCell::new(RustFunction(func)),
         }
     }
 
     #[inline]
-    fn call_raw<P>(&self, params: Params<'_, 'js>) -> Result<qjs::JSValue>
+    fn call_raw(&self, params: Params<'_, 'js>) -> Result<qjs::JSValue>
     where
         F: IntoJsFunc<'js, P>,
     {
@@ -82,7 +86,7 @@ impl<'js, F> JsFn<'js, F> {
 
     /// Through `call_raw` (which is instantiated anyway), this is only reached by a call of the
     /// `RustFunction` from Rust.
-    fn call_value<P>(f: &F, params: Params<'_, 'js>) -> Result<Value<'js>>
+    fn call_value(f: &F, params: Params<'_, 'js>) -> Result<Value<'js>>
     where
         F: IntoJsFunc<'js, P>,
     {
@@ -96,8 +100,8 @@ impl<'js, F> JsFn<'js, F> {
     /// The call function of the v-table of a `JsFn<F>` called with `P`.
     ///
     /// # Safety
-    /// The cell must be the cell of a `JsFn<F>` made by [`JsFn::cell`] with `P`.
-    unsafe fn call_ffi<P>(
+    /// The cell must be the cell of a `JsFn<F, P>` made by [`JsFn::cell`].
+    unsafe fn call_ffi(
         this_ptr: NonNull<ClassCell<()>>,
         ctx: *mut qjs::JSContext,
         function: qjs::JSValue,
@@ -121,16 +125,19 @@ impl<'js, F> JsFn<'js, F> {
         // An uncounted context for handling a panic or throwing the error after `params` has been
         // consumed: the engine keeps the context alive for the whole call.
         let ctx = Ctx::from_ptr_uncounted(ctx);
-        ctx.handle_panic(AssertUnwindSafe(|| match func.call_raw::<P>(params) {
+        ctx.handle_panic(AssertUnwindSafe(|| match func.call_raw(params) {
             Ok(value) => value,
             Err(error) => error.throw(&ctx),
         }))
     }
 }
 
-impl<'js, F> RustFunc<'js> for JsFn<'js, F> {
+impl<'js, F, P> RustFunc<'js> for JsFn<'js, F, P>
+where
+    F: IntoJsFunc<'js, P>,
+{
     fn call<'a>(&self, params: Params<'a, 'js>) -> Result<Value<'js>> {
-        (self.call)(&self.f, params)
+        Self::call_value(&self.f, params)
     }
 }
 
@@ -145,7 +152,7 @@ impl<'js, F, P> HasCall for CallMarker<F, P>
 where
     F: IntoJsFunc<'js, P> + 'js,
 {
-    const V_TABLE: VTable = VTable::rust_function(JsFn::<'js, F>::call_ffi::<P>);
+    const V_TABLE: VTable = VTable::rust_function(JsFn::<'js, F, P>::call_ffi);
 }
 
 unsafe impl<'js> JsLifetime<'js> for RustFunction<'js> {

@@ -7,7 +7,6 @@ use crate::{
     value::Constructor,
     Atom, Ctx, Error, FromJs, IntoJs, JsLifetime, Object, Result, Value,
 };
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::{hash::Hash, marker::PhantomData, mem, ops::Deref, ptr::NonNull};
 
@@ -236,8 +235,14 @@ impl<'js, C: JsClass<'js>> Class<'js, C> {
             ctx.handle_exception(qjs::JS_NewObjectProtoClass(ctx.as_ptr(), prototype, id))?
         };
 
-        let ptr = Box::into_raw(Box::new(cell));
-        unsafe { qjs::JS_SetOpaque(val, ptr.cast()) };
+        let ptr = match unsafe { ffi::alloc_cell(qjs::JS_GetRuntime(ctx.as_ptr()), cell) } {
+            Ok(ptr) => ptr,
+            Err(e) => {
+                unsafe { qjs::JS_FreeValue(ctx.as_ptr(), val) };
+                return Err(e);
+            }
+        };
+        unsafe { qjs::JS_SetOpaque(val, ptr.as_ptr().cast()) };
         Ok(Self(
             unsafe { Object::from_js_value(ctx, val) },
             PhantomData,
@@ -255,8 +260,15 @@ impl<'js, C: JsClass<'js>> Class<'js, C> {
                 id,
             ))?
         };
-        let ptr = Box::into_raw(Box::new(ClassCell::new(value)));
-        unsafe { qjs::JS_SetOpaque(val, ptr.cast()) };
+        let rt = unsafe { qjs::JS_GetRuntime(proto.ctx().as_ptr()) };
+        let ptr = match unsafe { ffi::alloc_cell(rt, ClassCell::new(value)) } {
+            Ok(ptr) => ptr,
+            Err(e) => {
+                unsafe { qjs::JS_FreeValue(proto.ctx().as_ptr(), val) };
+                return Err(e);
+            }
+        };
+        unsafe { qjs::JS_SetOpaque(val, ptr.as_ptr().cast()) };
         Ok(Self(
             unsafe { Object::from_js_value(proto.ctx.clone(), val) },
             PhantomData,
