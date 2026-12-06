@@ -1,4 +1,7 @@
 unreleased:
+- faster global searches for one character of a set (as /[&<]/g in HTML
+  escaping): the string is scanned directly instead of running the
+  backtracking engine at each position
 - JS_AbandonSuspended(): discards the suspended execution without
   running its catch/finally clauses or disposing its 'using' resources,
   so that a runtime restored from a snapshot holding a suspended call

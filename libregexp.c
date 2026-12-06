@@ -3349,6 +3349,70 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
     }
 }
 
+/* A search for one character of a set, as in /[&<]/g or /a/ (without the
+   'i', 'u' or 'v' flags): the bytecode is the unanchored prefix, the char
+   or range, and the match. Returns the set (char or range opcode) or NULL
+   for any other bytecode. */
+static const uint8_t *lre_char_set_search(const uint8_t *bc)
+{
+    const uint8_t *set, *p;
+    if (bc[0] != REOP_split_goto_first || get_u32(bc + 1) != 1 + 5 ||
+        bc[5] != REOP_any || bc[6] != REOP_goto ||
+        (int32_t)get_u32(bc + 7) != -(5 + 1 + 5) ||
+        bc[11] != REOP_save_start || bc[12] != 0)
+        return NULL;
+    set = p = bc + 13;
+    if (p[0] == REOP_char)
+        p += 3;
+    else if (p[0] == REOP_range)
+        p += 3 + get_u16(p + 1) * 4;
+    else
+        return NULL;
+    if (p[0] != REOP_save_end || p[1] != 0 || p[2] != REOP_match)
+        return NULL;
+    return set;
+}
+
+static inline BOOL lre_in_char_set(const uint8_t *set, uint32_t c)
+{
+    int n, i;
+    if (set[0] == REOP_char)
+        return c == get_u16(set + 1);
+    n = get_u16(set + 1);
+    for(i = 0; i < n; i++) {
+        if (c >= get_u16(set + 3 + i * 4) && c <= get_u16(set + 5 + i * 4))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/* the scan for a search lre_char_set_search() recognized */
+static int lre_exec_char_set(uint8_t **capture, const uint8_t *set,
+                             const uint8_t *cptr, const uint8_t *cbuf_end,
+                             int cbuf_type)
+{
+    if (cbuf_type == 0) {
+        const uint8_t *p;
+        for(p = cptr; p < cbuf_end; p++) {
+            if (lre_in_char_set(set, *p)) {
+                capture[0] = (uint8_t *)p;
+                capture[1] = (uint8_t *)(p + 1);
+                return 1;
+            }
+        }
+    } else {
+        const uint16_t *p, *end = (const uint16_t *)cbuf_end;
+        for(p = (const uint16_t *)cptr; p < end; p++) {
+            if (lre_in_char_set(set, *p)) {
+                capture[0] = (uint8_t *)p;
+                capture[1] = (uint8_t *)(p + 1);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 /* Return 1 if match, 0 if not match or < 0 if error (see LRE_RET_x). cindex is the
    starting position of the match and must be such as 0 <= cindex <=
    clen. */
@@ -3371,6 +3435,13 @@ int lre_exec(uint8_t **capture,
     s->host_interrupt_counter = lre_get_interrupt_counter(opaque);
     s->interrupt_counter = *s->host_interrupt_counter;
     s->opaque = opaque;
+
+    if (!s->is_unicode && !(re_flags & LRE_FLAG_IGNORECASE)) {
+        const uint8_t *set = lre_char_set_search(bc_buf + RE_HEADER_LEN);
+        if (set)
+            return lre_exec_char_set(capture, set, cbuf + (cindex << cbuf_type),
+                                     s->cbuf_end, cbuf_type);
+    }
 
     s->stack_buf = s->static_stack_buf;
     s->stack_size = countof(s->static_stack_buf);

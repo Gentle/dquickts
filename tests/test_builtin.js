@@ -957,6 +957,43 @@ function test_date()
     assert(Date.UTC(2017, 9, 22, 18, 10, 11 - 1e12, 91 + 1000e12), 1508695811091);
 }
 
+/* searches for one character of a set (a char or a class, no flags but
+   g, y, m or s), which lre_exec() scans for directly */
+function test_regexp_char_set_search()
+{
+    var re, a, s;
+    function esc(t) {
+        return t.replace(/[&<>"]/g, function (c) { return "&#" + c.charCodeAt(0) + ";"; });
+    }
+    assert(esc("a<b & c>\"d\""), "a&#60;b &#38; c&#62;&#34;d&#34;");
+    assert(esc(""), "");
+    assert(esc("plain"), "plain");
+    assert(esc("<"), "&#60;");
+    /* two-byte strings */
+    assert(esc("\u00e9<\u4e2d&"), "\u00e9&#60;\u4e2d&#38;");
+    /* lastIndex moves with each match, and resets at the end */
+    re = /[,;]/g;
+    s = "a,b;c";
+    a = re.exec(s); assert(a.index, 1); assert(re.lastIndex, 2);
+    a = re.exec(s); assert(a.index, 3); assert(re.lastIndex, 4);
+    assert(re.exec(s), null); assert(re.lastIndex, 0);
+    /* a match at the last position, and none past the end */
+    assert(/x/.exec("abcx").index, 3);
+    re = /x/g; re.lastIndex = 4;
+    assert(re.exec("abcx"), null);
+    /* one char, a negated class and ranges */
+    assert("aaab".search(/b/), 3);
+    assert("aaab".search(/[^a]/), 3);
+    assert("--Z9".search(/[0-9A-Z]/), 2);
+    assert("abc".split(/[b]/).join("|"), "a|c");
+    assert("a.b.c".replace(/\./g, "/"), "a/b/c");
+    assert(Array.from("x1y2".matchAll(/[0-9]/g), function (m) { return m.index; }).join(), "1,3");
+    /* flags it does not take still match as before */
+    assert("ABC".search(/[b]/i), 1);
+    assert("a\u{1F600}<".search(/[<]/u), 3);
+    assert(/b/y.exec("ab"), null);
+}
+
 function test_regexp()
 {
     var a, str;
@@ -1921,6 +1958,7 @@ test_json();
 test_duplicate_keys();
 test_date();
 test_regexp();
+test_regexp_char_set_search();
 test_symbol();
 test_map();
 test_weak_map();
