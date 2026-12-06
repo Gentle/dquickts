@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `opcode-stats` feature and `rquickjs::opcode_stats::read`: how often each opcode ran and how many calls of which kind there were, for every runtime of the process.
 - `Runtime::suspender` / `Suspender`, `Error::Suspended`, `Ctx::resume`, `Ctx::resume_with` and `Runtime::is_suspended`: suspend a running execution and continue it later.
 - `rquickjs::snapshot`: `Ctx::write_snapshot` (full, base and delta snapshots), `Runtime::read_snapshot`, `Runtime::drop_snapshot_base`, `SnapshotHost` (natives and `Persist` classes) and the optional `snapshot()`/`restore()` builtins with `Error::Restore`.
 - `Ctx::has_uncatchable_exception`.

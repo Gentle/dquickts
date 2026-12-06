@@ -1,4 +1,6 @@
 unreleased:
+- execution counts (CONFIG_OPCODE_STATS, JS_GetOpcodeStats(),
+  JS_GetOpcodeName()): the opcodes executed and the calls made, by kind
 - JS_AbandonSuspended(): discards the suspended execution without
   running its catch/finally clauses or disposing its 'using' resources,
   so that a runtime restored from a snapshot holding a suspended call

@@ -1714,6 +1714,16 @@ static void test_unshift_queue_memory(void)
    bytecode patches), which led to crashes and assertion failures or to
    a successful compilation with a pending exception (upstream
    bellard/quickjs issues 528, 530 and 532) */
+/* without CONFIG_OPCODE_STATS nothing is counted */
+static void test_opcode_stats(void)
+{
+#ifndef CONFIG_OPCODE_STATS
+    uint64_t opcodes[256], calls[JS_CALL_STATS_COUNT];
+    CHECK(JS_GetOpcodeStats(opcodes, calls) == 0);
+    CHECK(JS_GetOpcodeName(0) == NULL);
+#endif
+}
+
 static void test_parser_oom(void)
 {
     static const char src_head[] =
@@ -3367,6 +3377,7 @@ int main(void)
     test_json_parse_oom();
     test_unshift_queue_memory();
     test_parser_oom();
+    test_opcode_stats();
     test_detect_module();
     printf("test_api: OK\n");
     return 0;

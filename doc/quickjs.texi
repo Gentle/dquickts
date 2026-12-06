@@ -1532,6 +1532,19 @@ without an interrupt handler.
 It is used by the command line interpreter to implement a
 @code{Ctrl-C} handler.
 
+@subsection Execution counts
+
+In a build with @code{CONFIG_OPCODE_STATS}, the interpreter counts
+every opcode it executes and the calls it makes (@code{JS_CallInternal()}
+entries, generator and async function resumes, C function calls and
+@code{JS_GetPropertyInternal()} calls), for every runtime of the
+process. @code{JS_GetOpcodeStats()} reads the counts and
+@code{JS_GetOpcodeName()} gives the name of an opcode. The counts are
+atomic, so they are exact but slow down the interpreter: they tell what
+code runs, not how long it takes. Without @code{CONFIG_OPCODE_STATS},
+@code{JS_GetOpcodeStats()} returns 0 and @code{JS_GetOpcodeName()}
+@code{NULL}.
+
 @subsection Suspension
 
 A running synchronous execution can be suspended in-process and
