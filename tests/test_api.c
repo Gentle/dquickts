@@ -1714,6 +1714,41 @@ static void test_unshift_queue_memory(void)
    bytecode patches), which led to crashes and assertion failures or to
    a successful compilation with a pending exception (upstream
    bellard/quickjs issues 528, 530 and 532) */
+/* an exhausted heap throws "out of memory", even when the error object
+   itself does not fit below the limit */
+static void test_out_of_memory_error(void)
+{
+    JSRuntime *rt;
+    JSContext *ctx;
+    JSValue v, e, msg;
+    const char *str;
+    char src[128];
+    int step;
+
+    /* 48 allocation sizes leave every amount of room below the limit */
+    for(step = 0; step < 48; step++) {
+        rt = JS_NewRuntime();
+        ctx = JS_NewContext(rt);
+        JS_SetMemoryLimit(rt, 1 << 20);
+        snprintf(src, sizeof(src),
+                 "const a = []; for (;;) a.push('x'.repeat(%d) + a.length);",
+                 8 + step);
+        v = eval_str(ctx, src);
+        CHECK(JS_IsException(v));
+        e = JS_GetException(ctx);
+        CHECK(JS_IsError(ctx, e));
+        JS_SetMemoryLimit(rt, -1);
+        msg = JS_GetPropertyStr(ctx, e, "message");
+        str = JS_ToCString(ctx, msg);
+        CHECK(str && !strcmp(str, "out of memory"));
+        JS_FreeCString(ctx, str);
+        JS_FreeValue(ctx, msg);
+        JS_FreeValue(ctx, e);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
 static void test_parser_oom(void)
 {
     static const char src_head[] =
@@ -3367,6 +3402,7 @@ int main(void)
     test_json_parse_oom();
     test_unshift_queue_memory();
     test_parser_oom();
+    test_out_of_memory_error();
     test_detect_module();
     printf("test_api: OK\n");
     return 0;
