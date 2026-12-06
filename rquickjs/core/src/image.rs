@@ -35,6 +35,8 @@ extern "C" {
     fn JS_ImageObstacle(rt: *mut qjs::JSRuntime) -> *const c_char;
     fn JS_SetScrubFreed(rt: *mut qjs::JSRuntime, enable: c_int);
     fn JS_AbandonRuntime(rt: *mut qjs::JSRuntime);
+    fn JS_ForgetHostObjects(rt: *mut qjs::JSRuntime);
+    fn JS_GetHostFinalCount(rt: *mut qjs::JSRuntime) -> i64;
 }
 
 /// The alignment, and the distance, of regions.
@@ -287,6 +289,13 @@ pub async fn abandon(runtime: &AsyncRuntime) -> Result<()> {
     Ok(())
 }
 
+/// How many live objects of `runtime` [`abandon`] would finalize (Rust class objects, C closures
+/// and ArrayBuffers of the host), not counting those of the heap image it was copied from.
+pub fn host_objects(runtime: &AsyncRuntime) -> Option<i64> {
+    let lock = runtime.inner.try_lock()?;
+    Some(unsafe { JS_GetHostFinalCount(lock.runtime.rt.as_ptr()) })
+}
+
 /// [`abandon`] for a runtime whose lock is free (no JS is running and nothing waits for it), as
 /// when its last user lets go of it: fails if the lock is taken.
 pub fn abandon_now(runtime: &AsyncRuntime) -> Result<()> {
@@ -442,6 +451,13 @@ impl HeapImage {
         };
         if sa.used != sb.used || sa.size != sb.size {
             return Err(image_err("the runtimes use different amounts of memory"));
+        }
+        // What either holds is the image's own, and holds nothing outside of the region (or the
+        // comparison fails): an abandon of a copy needs to look only for the objects created
+        // since. The sources are best dropped, not abandoned, afterwards.
+        unsafe {
+            JS_ForgetHostObjects(lock_a.runtime.rt.as_ptr());
+            JS_ForgetHostObjects(lock_b.runtime.rt.as_ptr());
         }
         if sa.rt as usize - sa.base != sb.rt as usize - sb.base
             || sa.host_words != sb.host_words
@@ -689,9 +705,9 @@ mod test {
     use super::*;
     use crate::{async_with, CatchResultExt};
 
-    const SIZE: usize = 64 << 20;
+    pub(super) const SIZE: usize = 64 << 20;
 
-    async fn booted(slot: usize) -> (AsyncRuntime, AsyncContext, Persistent<Value<'static>>) {
+    pub(super) async fn booted(slot: usize) -> (AsyncRuntime, AsyncContext, Persistent<Value<'static>>) {
         let rt = runtime(Region::reserve(slot, SIZE).unwrap()).unwrap();
         let ctx = AsyncContext::full(&rt).await.unwrap();
         let root = async_with!(ctx => |ctx| {
@@ -787,6 +803,7 @@ mod test {
 
 #[cfg(test)]
 mod abandon_test {
+    use super::test::{booted, SIZE};
     use super::*;
     use crate::{
         async_with,
@@ -820,6 +837,41 @@ mod abandon_test {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn abandon_of_a_copy_finds_what_it_made() {
+        let (rt_a, ctx_a, root_a) = booted(130).await;
+        let (rt_b, ctx_b, root_b) = booted(131).await;
+        let image = HeapImage::capture(
+            ImageSource { runtime: &rt_a, contexts: &[ctx_a.clone()], roots: &[root_a.clone()] },
+            ImageSource { runtime: &rt_b, contexts: &[ctx_b.clone()], roots: &[root_b.clone()] },
+        )
+        .await
+        .unwrap();
+        let copy = image.instantiate(Region::reserve(132, SIZE).unwrap()).await.unwrap();
+        assert_eq!(host_objects(&copy.runtime), Some(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let d = dropped.clone();
+        let ctx = copy.contexts[0].clone();
+        async_with!(ctx => |ctx| {
+            let g = Class::instance(ctx.clone(), Guard(d.clone())).unwrap();
+            ctx.globals().set("g", g).unwrap();
+            ctx.eval::<(), _>("globalThis.junk = Array.from({ length: 5000 }, (_, i) => ({ i }))").unwrap();
+            let g = Class::instance(ctx.clone(), Guard(d.clone())).unwrap();
+            ctx.globals().set("h", g).unwrap();
+            // a dropped one is no longer looked for
+            drop(Class::instance(ctx.clone(), Guard(d.clone())).unwrap());
+        })
+        .await;
+        copy.runtime.run_gc().await;
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(host_objects(&copy.runtime), Some(2));
+        abandon(&copy.runtime).await.unwrap();
+        assert_eq!(dropped.load(Ordering::SeqCst), 3);
+        drop(ctx);
+        drop(copy);
+        assert_eq!(dropped.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test(flavor = "current_thread")]
