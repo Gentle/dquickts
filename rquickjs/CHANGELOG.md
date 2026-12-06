@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The data of class objects, function objects included, is allocated through the runtime's allocator instead of the Rust heap (unless it needs an alignment above a pointer's), and a `Function::new` closure which captures nothing allocates nothing.
 - Updated repository references and internal documentation links for the dquickts engine
 - Faster bindings, using new engine APIs (inline context reference counting, `JS_GetFastArray`, `JS_GetStringData`, `JS_GetTypedArrayData`, `JS_GetPropertyStrLen`/`JS_SetPropertyStrLen`, `JS_NewObjectFrom` with cached shapes, lazy error stacks): calling a Rust function from JS went from 46 to 12 ns, a class method from 46 to 10 ns, `Function::call` from 34 to 13 ns, `Object::get` with a `&str` key from 12 to 3.4 ns, `Vec<i32>` (100) to JS from 1000 to 200 ns and back from 1100 to 230 ns, a 1 KB Latin-1 or UTF-16 string to Rust from about 1 µs to 60–120 ns, and throwing an error from Rust from 277 to 44 ns (macOS arm64).
 - rquickjs sets the opaque of the contexts it creates (`JS_SetContextOpaque`); embedders must not replace it.

@@ -74,7 +74,6 @@ use crate::{
     Persistent, Result, Runtime, TypedArray, Value,
 };
 use alloc::{
-    boxed::Box,
     collections::{BTreeMap, BTreeSet},
     format,
     string::String as StdString,
@@ -470,9 +469,7 @@ where
     let data = <C::Changed<'js> as Persist<'js>>::load(ctx, saved)?;
     // owned by the object it is attached to: freed by the class finalizer (like
     // `Class::instance`)
-    let cell = Box::into_raw(Box::new(ClassCell::new(data)));
-    // SAFETY: `Box::into_raw` never returns null
-    Ok(unsafe { NonNull::new_unchecked(cell) }.cast())
+    unsafe { crate::class::ffi::alloc_cell(qjs::JS_GetRuntime(ctx.as_ptr()), ClassCell::new(data)) }
 }
 
 fn is_rust_function(value: &Value) -> bool {
