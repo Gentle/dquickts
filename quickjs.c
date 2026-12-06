@@ -61417,6 +61417,8 @@ struct JSRuntimeHostFields {
     const JSStructuredCloneHost *sc_host;
     void *sc_host_opaque;
     void *user_opaque;
+    /* of the thread which runs the runtime */
+    uintptr_t stack_top;
 };
 
 size_t JS_GetRuntimeHostFieldsSize(void)
@@ -61445,6 +61447,7 @@ void JS_SaveRuntimeHostFields(JSRuntime *rt, JSRuntimeHostFields *f)
     f->sc_host = rt->sc_host;
     f->sc_host_opaque = rt->sc_host_opaque;
     f->user_opaque = rt->user_opaque;
+    f->stack_top = rt->stack_top;
 }
 
 void JS_LoadRuntimeHostFields(JSRuntime *rt, const JSRuntimeHostFields *f)
@@ -61468,6 +61471,8 @@ void JS_LoadRuntimeHostFields(JSRuntime *rt, const JSRuntimeHostFields *f)
     rt->sc_host = f->sc_host;
     rt->sc_host_opaque = f->sc_host_opaque;
     rt->user_opaque = f->user_opaque;
+    rt->stack_top = f->stack_top;
+    update_stack_limit(rt);
 }
 
 int JS_GetHostWords(JSRuntime *rt, void **words, int max)
@@ -61494,6 +61499,8 @@ int JS_GetHostWords(JSRuntime *rt, void **words, int max)
     HOST_WORD(&rt->sc_host);
     HOST_WORD(&rt->sc_host_opaque);
     HOST_WORD(&rt->user_opaque);
+    HOST_WORD(&rt->stack_top);
+    HOST_WORD(&rt->stack_limit);
     list_for_each(el, &rt->context_list) {
         JSContext *ctx = list_entry(el, JSContext, link);
         HOST_WORD(&ctx->user_opaque);

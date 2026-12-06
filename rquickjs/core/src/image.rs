@@ -322,6 +322,11 @@ pub struct HeapImage {
     decorators: crate::runtime::Decorators,
 }
 
+// SAFETY: an image holds bytes, offsets and a snapshot host (`Send + Sync`); the raw
+// pointers in its values are offsets into its bytes, never dereferenced as they are.
+unsafe impl Send for HeapImage {}
+unsafe impl Sync for HeapImage {}
+
 /// A runtime to capture a [`HeapImage`] of, with its contexts and the values the image keeps.
 pub struct ImageSource<'a> {
     /// A runtime made with a [`Region`] as its allocator.

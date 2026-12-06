@@ -1858,7 +1858,8 @@ void JS_FreeSnapshotResult(JSRuntime *rt, JSSnapshotResult *res);
 
 /* The host fields of a runtime: its allocator's opaque (not its
    counters nor its limit), the callbacks and opaques the host set, its
-   info and its user opaque. */
+   info, its user opaque and the stack top of the thread running it (the
+   stack limit is computed again when they are loaded). */
 typedef struct JSRuntimeHostFields JSRuntimeHostFields;
 size_t JS_GetRuntimeHostFieldsSize(void);
 /* copy the host fields of 'rt' to 'fields' (JS_GetRuntimeHostFieldsSize()
