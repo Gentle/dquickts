@@ -339,6 +339,11 @@ impl<'js> ArrayBuffer<'js> {
         let ctx = val.ctx();
         let val = val.as_js_value();
         let mut size = MaybeUninit::<qjs::size_t>::uninit();
+        // `JS_GetArrayBuffer` raises a TypeError for anything that is not an
+        // ArrayBuffer, and for a detached one. Both mean `None` here, so that
+        // error is cleared rather than left pending, where whatever runs next
+        // in the context would throw it. One already pending stays.
+        let pending = unsafe { qjs::JS_HasException(ctx.as_ptr()) } != 0;
         let ptr = unsafe { qjs::JS_GetArrayBuffer(ctx.as_ptr(), size.as_mut_ptr(), val) };
 
         if let Some(ptr) = NonNull::new(ptr) {
@@ -346,8 +351,14 @@ impl<'js> ArrayBuffer<'js> {
                 .try_into()
                 .expect(qjs::SIZE_T_ERROR);
             Some(NonNull::slice_from_raw_parts(ptr, len))
-        } else {
+        } else if !pending && unsafe { qjs::JS_HasException(ctx.as_ptr()) } != 0 {
+            unsafe { qjs::JS_FreeValue(ctx.as_ptr(), qjs::JS_GetException(ctx.as_ptr())) };
             None
+        } else if pending {
+            None
+        } else {
+            // a buffer of length zero may have no data pointer
+            Some(NonNull::slice_from_raw_parts(NonNull::dangling(), 0))
         }
     }
 }
@@ -870,6 +881,28 @@ mod test {
                 unsafe { ab.as_bytes() }.unwrap(),
                 (0u8..8).collect::<Vec<_>>()
             );
+        });
+    }
+
+    #[test]
+    fn checking_a_non_buffer_leaves_no_exception() {
+        test_with(|ctx| {
+            for src in ["({})", "[]", "new Uint8Array(4)", "new DataView(new ArrayBuffer(4))"] {
+                let obj: Object = ctx.eval(src).unwrap();
+                assert!(!obj.is_array_buffer(), "{src}");
+                assert!(ArrayBuffer::from_object(obj).is_none(), "{src}");
+                assert!(!ctx.has_exception(), "{src} left an exception pending");
+            }
+            // detached: not usable, and no exception either
+            let obj: Object = ctx.eval("const b = new ArrayBuffer(8); b.transfer(); b").unwrap();
+            assert!(ArrayBuffer::from_object(obj).is_none());
+            assert!(!ctx.has_exception());
+            // empty and shared buffers are buffers
+            for src in ["new ArrayBuffer(0)", "new SharedArrayBuffer(4)"] {
+                let obj: Object = ctx.eval(src).unwrap();
+                let buf = ArrayBuffer::from_object(obj).expect(src);
+                assert_eq!(buf.as_raw().map(|p| p.len()), Some(if src.contains("(0)") { 0 } else { 4 }));
+            }
         });
     }
 }
