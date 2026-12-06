@@ -887,21 +887,31 @@ mod test {
     #[test]
     fn checking_a_non_buffer_leaves_no_exception() {
         test_with(|ctx| {
-            for src in ["({})", "[]", "new Uint8Array(4)", "new DataView(new ArrayBuffer(4))"] {
+            for src in [
+                "({})",
+                "[]",
+                "new Uint8Array(4)",
+                "new DataView(new ArrayBuffer(4))",
+            ] {
                 let obj: Object = ctx.eval(src).unwrap();
                 assert!(!obj.is_array_buffer(), "{src}");
                 assert!(ArrayBuffer::from_object(obj).is_none(), "{src}");
                 assert!(!ctx.has_exception(), "{src} left an exception pending");
             }
             // detached: not usable, and no exception either
-            let obj: Object = ctx.eval("const b = new ArrayBuffer(8); b.transfer(); b").unwrap();
+            let obj: Object = ctx
+                .eval("const b = new ArrayBuffer(8); b.transfer(); b")
+                .unwrap();
             assert!(ArrayBuffer::from_object(obj).is_none());
             assert!(!ctx.has_exception());
             // empty and shared buffers are buffers
             for src in ["new ArrayBuffer(0)", "new SharedArrayBuffer(4)"] {
                 let obj: Object = ctx.eval(src).unwrap();
                 let buf = ArrayBuffer::from_object(obj).expect(src);
-                assert_eq!(buf.as_raw().map(|p| p.len()), Some(if src.contains("(0)") { 0 } else { 4 }));
+                assert_eq!(
+                    buf.as_raw().map(|p| p.len()),
+                    Some(if src.contains("(0)") { 0 } else { 4 })
+                );
             }
         });
     }

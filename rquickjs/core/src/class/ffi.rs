@@ -39,10 +39,7 @@ pub(crate) unsafe extern "C" fn class_finalizer(rt: *mut qjs::JSRuntime, val: qj
 }
 
 /// FFI finalizer, destroying the object once it is delete by the Gc.
-pub(crate) unsafe extern "C" fn exotic_class_finalizer(
-    rt: *mut qjs::JSRuntime,
-    val: qjs::JSValue,
-) {
+pub(crate) unsafe extern "C" fn exotic_class_finalizer(rt: *mut qjs::JSRuntime, val: qjs::JSValue) {
     let class_id = Opaque::exotic_id();
     if let Some(ptr) = class_cell(val, class_id) {
         (ptr.as_ref().v_table.finalizer)(rt, ptr);
@@ -569,19 +566,28 @@ pub(crate) unsafe fn alloc_cell<T>(
     rt: *mut qjs::JSRuntime,
     cell: ClassCell<T>,
 ) -> crate::Result<NonNull<ClassCell<()>>> {
-    if mem::align_of::<ClassCell<T>>() > mem::align_of::<usize>() {
-        return Ok(NonNull::new_unchecked(Box::into_raw(Box::new(cell))).cast());
-    }
-    let ptr = qjs::js_malloc_rt(rt, mem::size_of::<ClassCell<T>>() as _) as *mut ClassCell<T>;
-    let Some(ptr) = NonNull::new(ptr) else {
-        return Err(crate::Error::Allocation);
+    let instance = !cell.v_table.is_of_class::<RustFunction<'static>>();
+    let ptr = if mem::align_of::<ClassCell<T>>() > mem::align_of::<usize>() {
+        NonNull::new_unchecked(Box::into_raw(Box::new(cell)))
+    } else {
+        let ptr = qjs::js_malloc_rt(rt, mem::size_of::<ClassCell<T>>() as _) as *mut ClassCell<T>;
+        let Some(ptr) = NonNull::new(ptr) else {
+            return Err(crate::Error::Allocation);
+        };
+        ptr.as_ptr().write(cell);
+        ptr
     };
-    ptr.as_ptr().write(cell);
+    if instance {
+        Opaque::from_runtime_ptr(rt).count_class_instance(1);
+    }
     Ok(ptr.cast())
 }
 
 /// Drops and frees a cell made by [`alloc_cell`] in the runtime `rt`.
 pub(crate) unsafe fn free_cell<T>(rt: *mut qjs::JSRuntime, cell: NonNull<ClassCell<T>>) {
+    if !cell.as_ref().v_table.is_of_class::<RustFunction<'static>>() {
+        Opaque::from_runtime_ptr(rt).count_class_instance(-1);
+    }
     if mem::align_of::<ClassCell<T>>() > mem::align_of::<usize>() {
         drop(Box::from_raw(cell.as_ptr()));
         return;

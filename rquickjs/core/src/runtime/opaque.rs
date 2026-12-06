@@ -98,6 +98,15 @@ impl Hasher for AddrHasher {
 /// The atoms of static property names, by the address and length of the names.
 type StaticAtomMap = HashMap<(usize, usize), Box<[qjs::JSAtom]>, BuildHasherDefault<AddrHasher>>;
 
+/// What a heap image keeps of the Rust data of a runtime: its JS values live in the image.
+#[cfg(feature = "image")]
+pub(crate) struct ImageState<'js> {
+    pub prototypes: alloc::vec::Vec<(TypeId, Option<Object<'js>>)>,
+    pub static_atoms: alloc::vec::Vec<((usize, usize), Box<[qjs::JSAtom]>)>,
+    pub snapshot_natives: Option<(Object<'js>, SnapshotHost)>,
+    pub decorators: Decorators,
+}
+
 /// Opaque book keeping data for Rust.
 pub(crate) struct Opaque<'js> {
     /// Used to carry a panic if a callback triggered one.
@@ -138,6 +147,10 @@ pub(crate) struct Opaque<'js> {
 
     userdata: UserDataMap,
 
+    /// The live Rust class objects other than functions: their data may own resources
+    /// outside of the runtime's heap, which a heap image must not hold.
+    class_instances: Cell<usize>,
+
     #[cfg(feature = "futures")]
     spawner: Option<UnsafeCell<Spawner>>,
 
@@ -172,6 +185,8 @@ impl<'js> Opaque<'js> {
             static_atoms: UnsafeCell::new(StaticAtomMap::default()),
 
             userdata: UserDataMap::default(),
+
+            class_instances: Cell::new(0),
 
             _marker: PhantomData,
 
@@ -234,6 +249,58 @@ impl<'js> Opaque<'js> {
         }
 
         Ok(())
+    }
+
+    /// Counts a Rust class object, other than a function, made (`+1`) or finalized (`-1`).
+    pub(crate) fn count_class_instance(&self, delta: isize) {
+        self.class_instances
+            .set(self.class_instances.get().wrapping_add_signed(delta));
+    }
+
+    #[cfg(feature = "image")]
+    pub(crate) fn image_state(&self) -> Result<ImageState<'js>, &'static str> {
+        if self.class_instances.get() != 0 {
+            return Err("the runtime has Rust class objects");
+        }
+        if !self.userdata.is_empty() {
+            return Err("the runtime has userdata");
+        }
+        if self
+            .spawner
+            .as_ref()
+            .is_some_and(|s| unsafe { !(*s.get()).is_empty() })
+        {
+            return Err("the runtime has spawned futures");
+        }
+        unsafe {
+            if (*self.builtin_request.get()).is_some() || (*self.resume_value.get()).is_some() {
+                return Err("the runtime is suspended");
+            }
+            Ok(ImageState {
+                prototypes: (*self.prototypes.get())
+                    .iter()
+                    .map(|(id, proto)| (*id, proto.clone()))
+                    .collect(),
+                static_atoms: (*self.static_atoms.get())
+                    .iter()
+                    .map(|(k, v)| (*k, v.clone()))
+                    .collect(),
+                snapshot_natives: (*self.snapshot_natives.get()).clone(),
+                decorators: self.decorators.get(),
+            })
+        }
+    }
+
+    #[cfg(feature = "image")]
+    pub(crate) unsafe fn set_image_state(&self, state: ImageState<'js>) {
+        let prototypes = &mut *self.prototypes.get();
+        prototypes.clear();
+        prototypes.extend(state.prototypes);
+        let atoms = &mut *self.static_atoms.get();
+        atoms.clear();
+        atoms.extend(state.static_atoms);
+        *self.snapshot_natives.get() = state.snapshot_natives;
+        self.decorators.set(state.decorators);
     }
 
     pub unsafe fn from_runtime_ptr<'a>(rt: *mut qjs::JSRuntime) -> &'a Self {
