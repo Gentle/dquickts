@@ -433,6 +433,8 @@ struct JSRuntime {
     void *user_opaque;
     /* run in LIFO order at the end of JS_FreeRuntime() */
     struct JSRuntimeFinalizerState *finalizers;
+    /* set by JS_AbandonRuntime(): nothing is freed any more */
+    BOOL abandoned;
 };
 
 typedef struct JSRuntimeFinalizerState {
@@ -2904,6 +2906,10 @@ void JS_FreeRuntime(JSRuntime *rt)
     BOOL leak = FALSE;
 #endif
 
+    /* its memory goes with the region it was allocated from */
+    if (rt->abandoned)
+        return;
+
     JS_FreeValueRT(rt, rt->current_exception);
 
     JS_DropSnapshotBase(rt);
@@ -3305,6 +3311,9 @@ void __JS_FreeContext(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
     int i;
+
+    if (rt->abandoned)
+        return;
 
     assert(js_rc(ctx)->ref_count == 0);
 
@@ -4533,13 +4542,13 @@ static int JS_AtomIsNumericIndex(JSContext *ctx, JSAtom atom)
 
 void JS_FreeAtom(JSContext *ctx, JSAtom v)
 {
-    if (!__JS_AtomIsConst(v))
+    if (!__JS_AtomIsConst(v) && !ctx->rt->abandoned)
         __JS_FreeAtom(ctx->rt, v);
 }
 
 void JS_FreeAtomRT(JSRuntime *rt, JSAtom v)
 {
-    if (!__JS_AtomIsConst(v))
+    if (!__JS_AtomIsConst(v) && !rt->abandoned)
         __JS_FreeAtom(rt, v);
 }
 
@@ -7971,6 +7980,9 @@ void __JS_FreeValueRT(JSRuntime *rt, JSValue v)
 {
     uint32_t tag = JS_VALUE_GET_TAG(v);
 
+    if (unlikely(rt->abandoned))
+        return;
+
 #ifdef ENABLE_DUMPS // JS_DUMP_FREE
     if (check_dump_flag(rt, JS_DUMP_FREE)) {
         printf("Freeing ");
@@ -8387,6 +8399,8 @@ static void JS_RunGCInternal(JSRuntime *rt, BOOL remove_weak_objects)
 
 void JS_RunGC(JSRuntime *rt)
 {
+    if (rt->abandoned)
+        return;
     JS_RunGCInternal(rt, TRUE);
 }
 
@@ -61515,6 +61529,43 @@ static void js_performance_init(JSContext *ctx);
 void JS_ResetTimeOrigin(JSContext *ctx)
 {
     js_performance_init(ctx);
+}
+
+void JS_AbandonRuntime(JSRuntime *rt)
+{
+    struct list_head *el;
+    JSRuntimeFinalizerState *fs;
+
+    rt->abandoned = TRUE;
+    list_for_each(el, &rt->gc_obj_list) {
+        JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
+        JSObject *p;
+        if (js_rc(gp)->gc_obj_type != JS_GC_OBJ_TYPE_JS_OBJECT)
+            continue;
+        p = (JSObject *)gp;
+        if (p->class_id >= JS_CLASS_INIT_COUNT) {
+            JSClassFinalizer *finalizer = rt->class_array[p->class_id].finalizer;
+            if (finalizer)
+                finalizer(rt, JS_MKPTR(JS_TAG_OBJECT, p));
+        } else if (p->class_id == JS_CLASS_C_CLOSURE) {
+            JSCClosureRecord *s = p->u.c_closure_record;
+            if (s && s->opaque_finalize)
+                s->opaque_finalize(s->opaque);
+        } else if (p->class_id == JS_CLASS_ARRAY_BUFFER ||
+                   p->class_id == JS_CLASS_SHARED_ARRAY_BUFFER) {
+            JSArrayBuffer *abuf = p->u.array_buffer;
+            if (!abuf)
+                continue;
+            if (abuf->shared && rt->sab_funcs.sab_free) {
+                rt->sab_funcs.sab_free(rt->sab_funcs.sab_opaque,
+                                       array_buffer_get_alloc_ptr(abuf));
+            } else if (abuf->free_func && abuf->free_func != js_array_buffer_free) {
+                abuf->free_func(rt, abuf->opaque, array_buffer_get_alloc_ptr(abuf));
+            }
+        }
+    }
+    for (fs = rt->finalizers; fs; fs = fs->next)
+        fs->finalizer(rt, fs->arg);
 }
 
 const char *JS_ImageObstacle(JSRuntime *rt)
