@@ -1,4 +1,7 @@
 unreleased:
+- pointers (shapes, Map keys of objects, snapshots) are hashed by their
+  low 32 bits only, so that a heap at a base 4 GiB away lays out its hash
+  tables alike
 - JS_AbandonSuspended(): discards the suspended execution without
   running its catch/finally clauses or disposing its 'using' resources,
   so that a runtime restored from a snapshot holding a suspended call

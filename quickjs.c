@@ -6436,9 +6436,8 @@ static uint32_t get_shape_hash(uint32_t h, int hash_bits)
 static uint32_t shape_initial_hash(JSObject *proto)
 {
     uint32_t h;
-    h = shape_hash(1, (uintptr_t)proto);
-    if (sizeof(proto) > 4)
-        h = shape_hash(h, (uint64_t)(uintptr_t)proto >> 32);
+    /* only the low 32 bits: a heap copied to a base 4 GiB away hashes alike */
+    h = shape_hash(1, (uint32_t)(uintptr_t)proto);
     return h;
 }
 
@@ -66109,11 +66108,8 @@ static uint32_t map_hash64(uint64_t a, int hash_bits)
 
 static uint32_t map_hash_pointer(uintptr_t a, int hash_bits)
 {
-#ifdef JS_PTR64
-    return map_hash64(a, hash_bits);
-#else
-    return map_hash32(a, hash_bits);
-#endif
+    /* only the low 32 bits: a heap copied to a base 4 GiB away hashes alike */
+    return map_hash32((uint32_t)a, hash_bits);
 }
 
 /* XXX: better hash ? */
