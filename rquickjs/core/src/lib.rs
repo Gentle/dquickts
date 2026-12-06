@@ -49,6 +49,7 @@ pub mod allocator;
 #[cfg(all(feature = "image", unix, target_pointer_width = "64"))]
 #[cfg_attr(feature = "doc-cfg", doc(cfg(feature = "image")))]
 pub mod image;
+pub mod opcode_stats;
 #[cfg(feature = "loader")]
 #[cfg_attr(feature = "doc-cfg", doc(cfg(feature = "loader")))]
 pub mod loader;
