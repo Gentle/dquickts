@@ -558,6 +558,36 @@ impl HeapImage {
         self.bytes.len() * 8
     }
 
+    /// Of the pages of `page` bytes the image spans, how many a copy at `base` no longer holds
+    /// as it was copied: what a copy-on-write mapping of the image would have had to copy.
+    ///
+    /// # Safety
+    /// `base` must be the base of a mapped region holding a copy of this image.
+    pub unsafe fn changed_pages(&self, base: usize, page: usize) -> (usize, usize) {
+        let delta = (base as u64).wrapping_sub(self.base as u64);
+        let words = page / 8;
+        let now = core::slice::from_raw_parts(base as *const u64, self.bytes.len());
+        let mut slots = self.slots.iter().peekable();
+        let mut changed = 0;
+        let pages = self.bytes.len().div_ceil(words);
+        for p in 0..pages {
+            let end = ((p + 1) * words).min(self.bytes.len());
+            let mut dirty = false;
+            for i in p * words..end {
+                let mut expected = self.bytes[i];
+                if slots.peek() == Some(&&(i as u32)) {
+                    slots.next();
+                    expected = expected.wrapping_add(delta);
+                }
+                if now[i] != expected {
+                    dirty = true;
+                }
+            }
+            changed += dirty as usize;
+        }
+        (changed, pages)
+    }
+
     /// The number of pointers moved for each copy.
     pub fn pointers(&self) -> usize {
         self.slots.len()
