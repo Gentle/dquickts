@@ -5,6 +5,10 @@ unreleased:
 - JS_SetRandomSeed(): sets the state of Math.random() in a context, so
   that a host can give each context restored from the same snapshot its
   own sequence
+- WASI builds leave out Atomics and the stack check, as Emscripten builds
+  do: WASI has no threads (Atomics pulled in pthread imports that can't
+  work there), and the stack check misjudged the stack of an engine built
+  as a shared wasm module, so that every eval threw
 - JS_AbandonSuspended(): discards the suspended execution without
   running its catch/finally clauses or disposing its 'using' resources,
   so that a runtime restored from a snapshot holding a suspended call
