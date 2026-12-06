@@ -628,13 +628,25 @@ impl HeapImage {
             let mut fields = alloc::vec![0u64; JS_GetRuntimeHostFieldsSize().div_ceil(8)];
             JS_SaveRuntimeHostFields(rt, fields.as_mut_ptr().cast());
 
+            // Copies the image 64 KiB at a time, relocating the pointers of each chunk while it
+            // is still in the cache: on machines with slow memory, a separate pass over the
+            // pointers costs a sixth of the copy. Only the high 32 bits of a pointer change
+            // (regions are 4 GiB apart). The slots are in ascending order.
+            const CHUNK: usize = 65536 / 8;
+            let src = self.bytes.as_ptr();
             let dst = base as *mut u64;
-            ptr::copy_nonoverlapping(self.bytes.as_ptr(), dst, self.bytes.len());
-            // only the high 32 bits of a pointer change (regions are 4 GiB apart)
             let delta = (base as u64).wrapping_sub(self.base as u64);
-            for &i in self.slots.iter() {
-                let w = dst.add(i as usize);
-                *w = (*w).wrapping_add(delta);
+            let len = self.bytes.len();
+            let mut slots = self.slots.iter().map(|&i| i as usize).peekable();
+            let mut at = 0;
+            while at < len {
+                let end = (at + CHUNK).min(len);
+                ptr::copy_nonoverlapping(src.add(at), dst.add(at), end - at);
+                while let Some(i) = slots.next_if(|&i| i < end) {
+                    let w = dst.add(i);
+                    *w = (*w).wrapping_add(delta);
+                }
+                at = end;
             }
 
             JS_LoadRuntimeHostFields(rt, fields.as_ptr().cast());
