@@ -22,3 +22,7 @@ The following environment variables can be used to control which WASI SDK is usi
 - `WASI_SDK`: Path to the WASI SDK to use during the build. If unset, this crate will download it automatically instead.
 - `RQUICKJS_SYS_NO_WASI_SDK`: If set to `1`, this crate will not attempt to use the WASI SDK
   and instead the `CC`, `AR`, and `CFLAGS` environment variables must be appropriately set.
+- `RQUICKJS_EXTERN_QUICKJS`: wasi targets only. A directory holding a `libquickjs.so` built
+  as a wasm side module: the crate links it as a shared library instead of compiling QuickJS
+  in, so the `JS_*` functions become imports, resolved when the component is composed. Host
+  builds ignore it and always compile QuickJS statically.
