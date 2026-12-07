@@ -16359,6 +16359,48 @@ int JS_ToInt64Ext(JSContext *ctx, int64_t *pres, JSValueConst val)
         return JS_ToInt64(ctx, pres, val);
 }
 
+/* ToInt32 of a double */
+static inline int32_t js_double_to_int32(double d)
+{
+    JSFloat64Union u;
+    int e;
+    int32_t ret;
+    u.d = d;
+    /* we avoid doing fmod(x, 2^32) */
+    e = (u.u64 >> 52) & 0x7ff;
+    if (likely(e <= (1023 + 30))) {
+        /* fast case */
+        ret = (int32_t)d;
+    } else if (e <= (1023 + 30 + 53)) {
+        uint64_t v;
+        /* remainder modulo 2^32 */
+        v = (u.u64 & (((uint64_t)1 << 52) - 1)) | ((uint64_t)1 << 52);
+        v = v << ((e - 1023) - 52 + 32);
+        ret = v >> 32;
+        /* take the sign into account */
+        if (u.u64 >> 63)
+            ret = -ret;
+    } else {
+        ret = 0; /* also handles NaN and +inf */
+    }
+    return ret;
+}
+
+/* ToInt32 of a number (int or float): FALSE for any other value */
+static inline BOOL js_number_to_int32(JSValueConst v, int32_t *pres)
+{
+    uint32_t tag = JS_VALUE_GET_TAG(v);
+    if (tag == JS_TAG_INT) {
+        *pres = JS_VALUE_GET_INT(v);
+        return TRUE;
+    }
+    if (JS_TAG_IS_FLOAT64(tag)) {
+        *pres = js_double_to_int32(JS_VALUE_GET_FLOAT64(v));
+        return TRUE;
+    }
+    return FALSE;
+}
+
 /* return (<0, 0) in case of exception */
 static int JS_ToInt32Free(JSContext *ctx, int32_t *pres, JSValue val)
 {
@@ -16375,30 +16417,7 @@ static int JS_ToInt32Free(JSContext *ctx, int32_t *pres, JSValue val)
         ret = JS_VALUE_GET_INT(val);
         break;
     case JS_TAG_FLOAT64:
-        {
-            JSFloat64Union u;
-            double d;
-            int e;
-            d = JS_VALUE_GET_FLOAT64(val);
-            u.d = d;
-            /* we avoid doing fmod(x, 2^32) */
-            e = (u.u64 >> 52) & 0x7ff;
-            if (likely(e <= (1023 + 30))) {
-                /* fast case */
-                ret = (int32_t)d;
-            } else if (e <= (1023 + 30 + 53)) {
-                uint64_t v;
-                /* remainder modulo 2^32 */
-                v = (u.u64 & (((uint64_t)1 << 52) - 1)) | ((uint64_t)1 << 52);
-                v = v << ((e - 1023) - 52 + 32);
-                ret = v >> 32;
-                /* take the sign into account */
-                if (u.u64 >> 63)
-                    ret = -ret;
-            } else {
-                ret = 0; /* also handles NaN and +inf */
-            }
-        }
+        ret = js_double_to_int32(JS_VALUE_GET_FLOAT64(val));
         break;
     default:
         val = JS_ToNumberFree(ctx, val);
@@ -22059,6 +22078,37 @@ static JSValue js_decorator_helper(JSContext *ctx, JSValueConst a,
 #endif
 
 /* argv[] is modified if (flags & JS_CALL_FLAG_COPY_ARGV) = 0. */
+
+/* A direct call of a C function from bytecode: what JS_CallInternal()
+   does for one, without entering it. 'func_obj' is of class
+   JS_CLASS_C_FUNCTION. */
+static force_inline JSValue js_call_c_function_direct(JSContext *ctx,
+                                                      JSValueConst func_obj,
+                                                      JSValueConst this_obj,
+                                                      int argc, JSValue *argv)
+{
+    JSRuntime *rt = ctx->rt;
+    JSStackFrame *saved_caller;
+    JSValue ret_val;
+
+    if (js_poll_interrupts(ctx))
+        return JS_EXCEPTION;
+    saved_caller = rt->native_caller_frame;
+    rt->native_caller_frame = rt->current_stack_frame;
+    rt->native_call_depth++;
+    ret_val = js_call_c_function(ctx, func_obj, this_obj, argc,
+                                 (JSValueConst *)argv, JS_CALL_FLAG_DIRECT);
+    rt->native_call_depth--;
+    rt->native_caller_frame = saved_caller;
+    return ret_val;
+}
+
+static inline BOOL js_is_c_function(JSValueConst v)
+{
+    return JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT &&
+        JS_VALUE_GET_OBJ(v)->class_id == JS_CLASS_C_FUNCTION;
+}
+
 static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                JSValueConst this_obj, JSValueConst new_target,
                                int argc, JSValue *argv, int flags)
@@ -22579,9 +22629,13 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             has_call_argc:
                 call_argv = sp - call_argc;
                 sf->cur_pc = pc;
-                ret_val = JS_CallInternal(ctx, call_argv[-1], JS_UNDEFINED,
-                                          JS_UNDEFINED, call_argc, call_argv,
-                                          JS_CALL_FLAG_DIRECT);
+                if (js_is_c_function(call_argv[-1]))
+                    ret_val = js_call_c_function_direct(ctx, call_argv[-1], JS_UNDEFINED,
+                                                        call_argc, call_argv);
+                else
+                    ret_val = JS_CallInternal(ctx, call_argv[-1], JS_UNDEFINED,
+                                              JS_UNDEFINED, call_argc, call_argv,
+                                              JS_CALL_FLAG_DIRECT);
                 if (unlikely(JS_IsException(ret_val)))
                     goto exception;
                 if (opcode == OP_tail_call)
@@ -22617,9 +22671,13 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 pc += 2;
                 call_argv = sp - call_argc;
                 sf->cur_pc = pc;
-                ret_val = JS_CallInternal(ctx, call_argv[-1], call_argv[-2],
-                                          JS_UNDEFINED, call_argc, call_argv,
-                                          JS_CALL_FLAG_DIRECT);
+                if (js_is_c_function(call_argv[-1]))
+                    ret_val = js_call_c_function_direct(ctx, call_argv[-1], call_argv[-2],
+                                                        call_argc, call_argv);
+                else
+                    ret_val = JS_CallInternal(ctx, call_argv[-1], call_argv[-2],
+                                              JS_UNDEFINED, call_argc, call_argv,
+                                              JS_CALL_FLAG_DIRECT);
                 if (unlikely(JS_IsException(ret_val)))
                     goto exception;
                 if (opcode == OP_tail_call_method)
@@ -24577,6 +24635,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_shl):
             {
                 JSValue op1, op2;
+                int32_t n1, n2;
                 op1 = sp[-2];
                 op2 = sp[-1];
                 if (likely(JS_VALUE_IS_BOTH_INT(op1, op2))) {
@@ -24585,6 +24644,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     v2 = JS_VALUE_GET_INT(op2);
                     v2 &= 0x1f;
                     sp[-2] = JS_NewInt32(ctx, v1 << v2);
+                    sp--;
+                } else if (js_number_to_int32(op1, &n1) &&
+                           js_number_to_int32(op2, &n2)) {
+                    int32_t v1 = n1, v2 = n2;
+                    sp[-2] = JS_NewInt32(ctx, (uint32_t)v1 << (v2 & 0x1f));
                     sp--;
                 } else {
                     sf->cur_pc = pc;
@@ -24597,6 +24661,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_shr):
             {
                 JSValue op1, op2;
+                int32_t n1, n2;
                 op1 = sp[-2];
                 op2 = sp[-1];
                 if (likely(JS_VALUE_IS_BOTH_INT(op1, op2))) {
@@ -24606,6 +24671,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     sp[-2] = JS_NewUint32(ctx,
                                           (uint32_t)JS_VALUE_GET_INT(op1) >>
                                           v2);
+                    sp--;
+                } else if (js_number_to_int32(op1, &n1) &&
+                           js_number_to_int32(op2, &n2)) {
+                    int32_t v1 = n1, v2 = n2;
+                    sp[-2] = JS_NewUint32(ctx, (uint32_t)v1 >> (v2 & 0x1f));
                     sp--;
                 } else {
                     sf->cur_pc = pc;
@@ -24618,6 +24688,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_sar):
             {
                 JSValue op1, op2;
+                int32_t n1, n2;
                 op1 = sp[-2];
                 op2 = sp[-1];
                 if (likely(JS_VALUE_IS_BOTH_INT(op1, op2))) {
@@ -24626,6 +24697,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     v2 &= 0x1f;
                     sp[-2] = JS_NewInt32(ctx,
                                           (int)JS_VALUE_GET_INT(op1) >> v2);
+                    sp--;
+                } else if (js_number_to_int32(op1, &n1) &&
+                           js_number_to_int32(op2, &n2)) {
+                    int32_t v1 = n1, v2 = n2;
+                    sp[-2] = JS_NewInt32(ctx, v1 >> (v2 & 0x1f));
                     sp--;
                 } else {
                     sf->cur_pc = pc;
@@ -24638,12 +24714,18 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_and):
             {
                 JSValue op1, op2;
+                int32_t n1, n2;
                 op1 = sp[-2];
                 op2 = sp[-1];
                 if (likely(JS_VALUE_IS_BOTH_INT(op1, op2))) {
                     sp[-2] = JS_NewInt32(ctx,
                                          JS_VALUE_GET_INT(op1) &
                                          JS_VALUE_GET_INT(op2));
+                    sp--;
+                } else if (js_number_to_int32(op1, &n1) &&
+                           js_number_to_int32(op2, &n2)) {
+                    int32_t v1 = n1, v2 = n2;
+                    sp[-2] = JS_NewInt32(ctx, v1 & v2);
                     sp--;
                 } else {
                     sf->cur_pc = pc;
@@ -24656,12 +24738,18 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_or):
             {
                 JSValue op1, op2;
+                int32_t n1, n2;
                 op1 = sp[-2];
                 op2 = sp[-1];
                 if (likely(JS_VALUE_IS_BOTH_INT(op1, op2))) {
                     sp[-2] = JS_NewInt32(ctx,
                                          JS_VALUE_GET_INT(op1) |
                                          JS_VALUE_GET_INT(op2));
+                    sp--;
+                } else if (js_number_to_int32(op1, &n1) &&
+                           js_number_to_int32(op2, &n2)) {
+                    int32_t v1 = n1, v2 = n2;
+                    sp[-2] = JS_NewInt32(ctx, v1 | v2);
                     sp--;
                 } else {
                     sf->cur_pc = pc;
@@ -24674,12 +24762,18 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_xor):
             {
                 JSValue op1, op2;
+                int32_t n1, n2;
                 op1 = sp[-2];
                 op2 = sp[-1];
                 if (likely(JS_VALUE_IS_BOTH_INT(op1, op2))) {
                     sp[-2] = JS_NewInt32(ctx,
                                          JS_VALUE_GET_INT(op1) ^
                                          JS_VALUE_GET_INT(op2));
+                    sp--;
+                } else if (js_number_to_int32(op1, &n1) &&
+                           js_number_to_int32(op2, &n2)) {
+                    int32_t v1 = n1, v2 = n2;
+                    sp[-2] = JS_NewInt32(ctx, v1 ^ v2);
                     sp--;
                 } else {
                     sf->cur_pc = pc;
@@ -61079,8 +61173,10 @@ static JSValue js_math_imul(JSContext *ctx, JSValueConst this_val,
                             int argc, JSValueConst *argv)
 {
     uint32_t a, b, c;
-    int32_t d;
+    int32_t d, n1, n2;
 
+    if (js_number_to_int32(argv[0], &n1) && js_number_to_int32(argv[1], &n2))
+        return JS_NewInt32(ctx, (int32_t)((uint32_t)n1 * (uint32_t)n2));
     if (JS_ToUint32(ctx, &a, argv[0]))
         return JS_EXCEPTION;
     if (JS_ToUint32(ctx, &b, argv[1]))

@@ -957,6 +957,68 @@ function test_date()
     assert(Date.UTC(2017, 9, 22, 18, 10, 11 - 1e12, 91 + 1000e12), 1508695811091);
 }
 
+/* C functions called from the call opcodes, which call them directly */
+function test_native_calls()
+{
+    var o, stack;
+    function f() { return JSON.parse("{bad"); }
+    try {
+        f();
+        assert(false);
+    } catch (e) {
+        assert(e instanceof SyntaxError);
+        stack = e.stack.split("\n");
+        assert(stack[1].trim(), "at parse (native)");
+        assert(stack[2].indexOf("at f ") >= 0, true, e.stack);
+    }
+    /* 'this' of a method call, and of a C function taken as a method */
+    assert("xy".toUpperCase(), "XY");
+    o = { m: String.prototype.toUpperCase, toString: function () { return "ab"; } };
+    assert(o.m(), "AB");
+    /* a C function in tail position */
+    function tail(a, b) { return Math.max(a, b); }
+    assert(tail(2, 5), 5);
+    /* a C function given fewer arguments than it declares */
+    assert(Math.max(), -Infinity);
+    assert(String.fromCharCode(), "");
+    /* a non-function still throws a TypeError */
+    o = { m: 1 };
+    try { o.m(); assert(false); } catch (e) { assert(e instanceof TypeError); }
+}
+
+/* the bitwise operators and Math.imul convert float operands to int32
+   inline: they must agree with the generic conversion (an object operand,
+   whose valueOf() gives the same number, takes it) */
+function test_bitwise_float_operands()
+{
+    var nums = [0, -0, 0.5, -1.5, 1, -1, 31, 32, 33, 2147483647, 2147483648,
+                -2147483648, -2147483649, 4294967295, 4294967296, 4294967301,
+                0xe6546b64, 1e10, -1e10, 1e20, 2 ** 52 + 0.5, 2 ** 53 + 2,
+                2 ** 84 + 2 ** 32, 2 ** 85, 2 ** 1023, Number.MIN_VALUE,
+                -Number.MAX_VALUE, NaN, Infinity, -Infinity];
+    var ops = {
+        "|": function (a, b) { return a | b; },
+        "&": function (a, b) { return a & b; },
+        "^": function (a, b) { return a ^ b; },
+        "<<": function (a, b) { return a << b; },
+        ">>": function (a, b) { return a >> b; },
+        ">>>": function (a, b) { return a >>> b; },
+        "imul": Math.imul,
+    };
+    function boxed(x) { return { valueOf: function () { return x; } }; }
+    for (var name in ops) {
+        var op = ops[name];
+        for (var i = 0; i < nums.length; i++) {
+            for (var j = 0; j < nums.length; j++) {
+                var a = nums[i], b = nums[j];
+                assert(op(a, b), op(boxed(a), boxed(b)), a + " " + name + " " + b);
+            }
+        }
+    }
+    /* the MurmurHash3 step that motivated it */
+    assert((0x1b873593 * 5 + 0xe6546b64) | 0, 1878554435);
+}
+
 /* searches for one character of a set (a char or a class, no flags but
    g, y, m or s), which lre_exec() scans for directly */
 function test_regexp_char_set_search()
@@ -1958,6 +2020,8 @@ test_json();
 test_duplicate_keys();
 test_date();
 test_regexp();
+test_bitwise_float_operands();
+test_native_calls();
 test_regexp_char_set_search();
 test_symbol();
 test_map();
