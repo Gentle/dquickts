@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `rquickjs::snapshot`: `Ctx::write_snapshot` (full, base and delta snapshots), `Runtime::read_snapshot`, `Runtime::drop_snapshot_base`, `SnapshotHost` (natives and `Persist` classes) and the optional `snapshot()`/`restore()` builtins with `Error::Restore`.
 - `AsyncRuntime::read_snapshot` (returning `AsyncRestored`) and `AsyncRuntime::drop_snapshot_base`: restore snapshots into an async runtime (`futures` feature).
 - `Ctx::has_uncatchable_exception`.
+- `Ctx::set_random_seed`: give each context restored from the same snapshot its own `Math.random()` sequence.
 - `ArrayBuffer::is_immutable`.
 - `StringNormalize` and `AToB` (`atob()`/`btoa()`) intrinsics.
 - TypeScript: `EvalOptions::typescript`; files and modules named `*.ts`, `*.mts`, `*.cts` are TypeScript (`Ctx::eval_file`, `Module::declare`/`evaluate`, `ScriptLoader`); `FileResolver` resolves `./x.js` to an existing `./x.ts` and tries `{}.ts`/`{}.mts`; `Runtime::set_decorators` (`Decorators`: standard, TypeScript legacy, legacy with `design:*` metadata).

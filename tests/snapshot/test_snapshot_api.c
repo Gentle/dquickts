@@ -435,6 +435,50 @@ static void test_reproducible_base(void)
     free(full);
 }
 
+/* Contexts restored from the same snapshot share its Math.random()
+   state until JS_SetRandomSeed() gives each one its own. */
+static void test_random_seed(void)
+{
+    JSContext *ctx = new_context(new_runtime());
+    JSContext *ctx1, *ctx2;
+    uint8_t *full;
+    size_t full_size;
+    char *a, *b;
+
+    JS_FreeValue(ctx, eval(ctx, "Math.random()"));
+    full = write_snapshot(ctx, &full_size, NULL, 0);
+    CHECK(full != NULL);
+    ctx1 = full ? read_snapshot(full, full_size, NULL, 0) : NULL;
+    ctx2 = full ? read_snapshot(full, full_size, NULL, 0) : NULL;
+    if (ctx1 && ctx2) {
+        /* restored: the same sequence */
+        a = eval_string(ctx1, "Math.random()");
+        CHECK_STRING(ctx2, eval(ctx2, "Math.random()"), a);
+        free(a);
+
+        /* other seeds, other sequences; the same seed, the same one */
+        JS_SetRandomSeed(ctx1, 42);
+        JS_SetRandomSeed(ctx2, 43);
+        a = eval_string(ctx1, "Math.random()");
+        b = eval_string(ctx2, "Math.random()");
+        CHECK(a && b && strcmp(a, b) != 0);
+        free(b);
+        JS_SetRandomSeed(ctx2, 42);
+        CHECK_STRING(ctx2, eval(ctx2, "Math.random()"), a);
+        free(a);
+
+        /* 0 does not stop the generator */
+        JS_SetRandomSeed(ctx1, 0);
+        CHECK_STRING(ctx1, eval(ctx1, "String(Math.random() !== Math.random())"), "true");
+    }
+    if (ctx1)
+        free_context_and_runtime(ctx1);
+    if (ctx2)
+        free_context_and_runtime(ctx2);
+    free(full);
+    free_context_and_runtime(ctx);
+}
+
 /* Incremental snapshots: natives, global changes and an application
    script make the base; the following snapshots are small deltas of it,
    also when written by a runtime restored from the base and a delta. */
@@ -1235,6 +1279,7 @@ int main(void)
     test_incremental();
     test_immutable_buffer();
     test_reproducible_base();
+    test_random_seed();
     test_suspend_call();
     test_errors();
     test_c_closure();
