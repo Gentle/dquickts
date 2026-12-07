@@ -1,4 +1,6 @@
 unreleased:
+- faster bitwise operators and Math.imul() on float operands, as in
+  x + 0xe6546b64 | 0: they are converted to int32 inline
 - faster calls of C functions from bytecode: the call opcodes call them
   directly instead of entering JS_CallInternal()
 - JS_AbandonSuspended(): discards the suspended execution without

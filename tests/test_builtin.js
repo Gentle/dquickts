@@ -986,6 +986,39 @@ function test_native_calls()
     try { o.m(); assert(false); } catch (e) { assert(e instanceof TypeError); }
 }
 
+/* the bitwise operators and Math.imul convert float operands to int32
+   inline: they must agree with the generic conversion (an object operand,
+   whose valueOf() gives the same number, takes it) */
+function test_bitwise_float_operands()
+{
+    var nums = [0, -0, 0.5, -1.5, 1, -1, 31, 32, 33, 2147483647, 2147483648,
+                -2147483648, -2147483649, 4294967295, 4294967296, 4294967301,
+                0xe6546b64, 1e10, -1e10, 1e20, 2 ** 52 + 0.5, 2 ** 53 + 2,
+                2 ** 84 + 2 ** 32, 2 ** 85, 2 ** 1023, Number.MIN_VALUE,
+                -Number.MAX_VALUE, NaN, Infinity, -Infinity];
+    var ops = {
+        "|": function (a, b) { return a | b; },
+        "&": function (a, b) { return a & b; },
+        "^": function (a, b) { return a ^ b; },
+        "<<": function (a, b) { return a << b; },
+        ">>": function (a, b) { return a >> b; },
+        ">>>": function (a, b) { return a >>> b; },
+        "imul": Math.imul,
+    };
+    function boxed(x) { return { valueOf: function () { return x; } }; }
+    for (var name in ops) {
+        var op = ops[name];
+        for (var i = 0; i < nums.length; i++) {
+            for (var j = 0; j < nums.length; j++) {
+                var a = nums[i], b = nums[j];
+                assert(op(a, b), op(boxed(a), boxed(b)), a + " " + name + " " + b);
+            }
+        }
+    }
+    /* the MurmurHash3 step that motivated it */
+    assert((0x1b873593 * 5 + 0xe6546b64) | 0, 1878554435);
+}
+
 function test_regexp()
 {
     var a, str;
@@ -1950,6 +1983,7 @@ test_json();
 test_duplicate_keys();
 test_date();
 test_regexp();
+test_bitwise_float_operands();
 test_native_calls();
 test_symbol();
 test_map();
