@@ -44,6 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `ArrayBuffer::from_object`, `Object::is_array_buffer` and `as_array_buffer` no longer leave a TypeError pending when the value is not an ArrayBuffer (or is detached), which the next operation in the context would throw. A zero-length buffer is an ArrayBuffer.
 - Fixed `Ctx::eval` and other related methods returning a `String contained internal null bytes` error when JS source contains null bytes
 - Fixed `#[rquickjs::methods]` failing to compile a setter with no matching getter
 - Fixed `Promise::result` and `Promise::into_future` leaving an already rejected promise unhandled, which made the host promise rejection tracker report a false unhandled rejection
