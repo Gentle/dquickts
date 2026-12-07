@@ -104,6 +104,7 @@ dump-read-object = ["rquickjs-sys/dump-read-object"]
 
 # Disable QuickJS for faster performance
 disable-assertions = ["rquickjs-sys/disable-assertions"]
+opcode-stats = ["rquickjs-sys/opcode-stats"]
 
 # Enable compilation tests
 compile-tests = []

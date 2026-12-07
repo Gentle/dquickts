@@ -216,6 +216,19 @@ typedef enum {
 
 typedef enum OPCodeEnum OPCodeEnum;
 
+#ifdef CONFIG_OPCODE_STATS
+/* Counts of executed opcodes and of calls, for every runtime of the
+   process (see JS_GetOpcodeStats()). The increments are atomic: counting
+   slows the interpreter down, so this is for counting, not timing. */
+static uint64_t js_opcode_stats[256];
+static uint64_t js_call_stats[JS_CALL_STATS_COUNT];
+#define OP_STAT(op) __atomic_fetch_add(&js_opcode_stats[op], 1, __ATOMIC_RELAXED)
+#define CALL_STAT(i) __atomic_fetch_add(&js_call_stats[i], 1, __ATOMIC_RELAXED)
+#else
+#define OP_STAT(op) ((void)0)
+#define CALL_STAT(i) ((void)0)
+#endif
+
 /* JS malloc */
 
 #define JS_MALLOC_ALIGN 8
@@ -10649,6 +10662,7 @@ JSValue JS_GetPropertyInternal(JSContext *ctx, JSValueConst obj,
     JSProperty *pr;
     JSShapeProperty *prs;
     uint32_t tag;
+    CALL_STAT(JS_CALL_STATS_GET_PROPERTY);
 
     tag = JS_VALUE_GET_TAG(obj);
     if (unlikely(tag != JS_TAG_OBJECT)) {
@@ -20806,6 +20820,7 @@ static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
                                   int argc, JSValueConst *argv, int flags)
 {
     JSRuntime *rt = ctx->rt;
+    CALL_STAT(JS_CALL_STATS_C_FUNCTION);
     JSCFunctionType func;
     JSObject *p;
     JSStackFrame sf_s, *sf = &sf_s, *prev_sf;
@@ -22091,6 +22106,7 @@ static force_inline JSValue js_call_c_function_direct(JSContext *ctx,
     JSStackFrame *saved_caller;
     JSValue ret_val;
 
+    CALL_STAT(JS_CALL_STATS_CALL);
     if (js_poll_interrupts(ctx))
         return JS_EXCEPTION;
     saved_caller = rt->native_caller_frame;
@@ -22125,7 +22141,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     size_t alloca_size;
 
 #if !DIRECT_DISPATCH
-#define SWITCH(pc)      switch (opcode = *pc++)
+#define SWITCH(pc)      switch (opcode = *pc++, OP_STAT(opcode), opcode)
 #define CASE(op)        case op
 #define DEFAULT         default
 #define BREAK           break
@@ -22140,7 +22156,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 #include "quickjs-opcode.h"
         [ OP_COUNT ... 255 ] = &&case_default
     };
-#define SWITCH(pc)      goto *dispatch_table[opcode = *pc++];
+#define SWITCH(pc)      { opcode = *pc++; OP_STAT(opcode); goto *dispatch_table[opcode]; }
 #ifdef OPCODE_ASM_LABEL
 #define CASE(op)        case_ ## op: asm volatile("label_" #op ":\n.globl label_" #op); dummy_case_ ## op
 #else
@@ -22161,6 +22177,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         }                                                       \
     } while (0)
 
+    CALL_STAT((flags & JS_CALL_FLAG_GENERATOR) ? JS_CALL_STATS_RESUME : JS_CALL_STATS_CALL);
     if (js_poll_interrupts(caller_ctx))
         return JS_EXCEPTION;
     if (unlikely(JS_VALUE_GET_TAG(func_obj) != JS_TAG_OBJECT)) {
@@ -79893,3 +79910,44 @@ static JSValue js_global_structuredClone(JSContext *ctx, JSValueConst this_val,
 
 /* heap snapshots (JS_WriteSnapshot(), JS_ReadSnapshot()) */
 #include "quickjs-snapshot.c"
+
+#ifdef CONFIG_OPCODE_STATS
+static const char * const js_opcode_names[256] = {
+#define FMT(f)
+#define DEF(id, size, n_pop, n_push, f) #id,
+#if SHORT_OPCODES
+#define def(id, size, n_pop, n_push, f)
+#else
+#define def(id, size, n_pop, n_push, f)
+#endif
+#include "quickjs-opcode.h"
+#undef DEF
+#undef def
+#undef FMT
+};
+
+int JS_GetOpcodeStats(uint64_t *opcodes, uint64_t *calls)
+{
+    int i;
+    for (i = 0; i < 256; i++)
+        opcodes[i] = __atomic_load_n(&js_opcode_stats[i], __ATOMIC_RELAXED);
+    for (i = 0; i < JS_CALL_STATS_COUNT; i++)
+        calls[i] = __atomic_load_n(&js_call_stats[i], __ATOMIC_RELAXED);
+    return 1;
+}
+
+const char *JS_GetOpcodeName(int op)
+{
+    return op >= 0 && op < 256 ? js_opcode_names[op] : NULL;
+}
+#else
+int JS_GetOpcodeStats(uint64_t *opcodes, uint64_t *calls)
+{
+    return 0;
+}
+
+const char *JS_GetOpcodeName(int op)
+{
+    return NULL;
+}
+#endif

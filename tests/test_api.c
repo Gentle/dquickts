@@ -1714,6 +1714,16 @@ static void test_unshift_queue_memory(void)
    bytecode patches), which led to crashes and assertion failures or to
    a successful compilation with a pending exception (upstream
    bellard/quickjs issues 528, 530 and 532) */
+/* without CONFIG_OPCODE_STATS nothing is counted */
+static void test_opcode_stats(void)
+{
+#ifndef CONFIG_OPCODE_STATS
+    uint64_t opcodes[256], calls[JS_CALL_STATS_COUNT];
+    CHECK(JS_GetOpcodeStats(opcodes, calls) == 0);
+    CHECK(JS_GetOpcodeName(0) == NULL);
+#endif
+}
+
 /* an exhausted heap throws "out of memory", even when the error object
    itself does not fit below the limit */
 static void test_out_of_memory_error(void)
@@ -3402,6 +3412,7 @@ int main(void)
     test_json_parse_oom();
     test_unshift_queue_memory();
     test_parser_oom();
+    test_opcode_stats();
     test_out_of_memory_error();
     test_detect_module();
     printf("test_api: OK\n");

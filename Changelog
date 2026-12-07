@@ -12,6 +12,8 @@ unreleased:
   x + 0xe6546b64 | 0: they are converted to int32 inline
 - faster calls of C functions from bytecode: the call opcodes call them
   directly instead of entering JS_CallInternal()
+- execution counts (CONFIG_OPCODE_STATS, JS_GetOpcodeStats(),
+  JS_GetOpcodeName()): the opcodes executed and the calls made, by kind
 - JS_AbandonSuspended(): discards the suspended execution without
   running its catch/finally clauses or disposing its 'using' resources,
   so that a runtime restored from a snapshot holding a suspended call

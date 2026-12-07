@@ -1851,6 +1851,21 @@ void JS_DropSnapshotBase(JSRuntime *rt);
 /* free the arrays of 'res' (not the contexts and values it references) */
 void JS_FreeSnapshotResult(JSRuntime *rt, JSSnapshotResult *res);
 
+/* Execution counts, in a build with CONFIG_OPCODE_STATS (else
+   JS_GetOpcodeStats() returns 0): the opcodes executed (256 counts, by
+   opcode) and the calls (JS_CALL_STATS_COUNT counts), in every runtime of
+   the process since it started. */
+enum {
+    JS_CALL_STATS_CALL,         /* JS_CallInternal() entries */
+    JS_CALL_STATS_RESUME,       /* generator and async function resumes */
+    JS_CALL_STATS_C_FUNCTION,   /* calls of C functions */
+    JS_CALL_STATS_GET_PROPERTY, /* JS_GetPropertyInternal() calls */
+    JS_CALL_STATS_COUNT,
+};
+int JS_GetOpcodeStats(uint64_t *opcodes, uint64_t *calls);
+/* The name of opcode 'op' in a build with CONFIG_OPCODE_STATS, else NULL. */
+const char *JS_GetOpcodeName(int op);
+
 /* only exported for os.Worker() */
 JSAtom JS_GetScriptOrModuleName(JSContext *ctx, int n_stack_levels);
 /* only exported for os.Worker() */

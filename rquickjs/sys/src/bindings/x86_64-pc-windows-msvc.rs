@@ -2284,6 +2284,12 @@ unsafe extern "C" {
     pub fn JS_FreeSnapshotResult(rt: *mut JSRuntime, res: *mut JSSnapshotResult);
 }
 unsafe extern "C" {
+    pub fn JS_GetOpcodeStats(opcodes: *mut u64, calls: *mut u64) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn JS_GetOpcodeName(op: ::core::ffi::c_int) -> *const ::core::ffi::c_char;
+}
+unsafe extern "C" {
     pub fn JS_GetScriptOrModuleName(
         ctx: *mut JSContext,
         n_stack_levels: ::core::ffi::c_int,
