@@ -5,6 +5,9 @@ unreleased:
 - fixed JS_ThrowOutOfMemory() leaving a null exception when the heap was
   too close to its memory limit to build the "out of memory" error: it is
   now built above the limit
+- faster global searches for one character of a set (as /[&<]/g in HTML
+  escaping): the string is scanned directly instead of running the
+  backtracking engine at each position
 - JS_AbandonSuspended(): discards the suspended execution without
   running its catch/finally clauses or disposing its 'using' resources,
   so that a runtime restored from a snapshot holding a suspended call
