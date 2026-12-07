@@ -316,6 +316,31 @@ mod test {
     }
 
     #[test]
+    fn out_of_memory_is_an_error_at_any_headroom() {
+        // Allocations of every size up to a pointer's worth of steps leave every
+        // amount of room below the limit; the error must be built in all of them.
+        for step in 0..48 {
+            let rt = Runtime::new().unwrap();
+            let ctx = crate::Context::full(&rt).unwrap();
+            rt.set_memory_limit(1 << 20);
+            ctx.with(|ctx| {
+                let src = format!(
+                    "const a = []; for (;;) a.push('x'.repeat({}) + a.length);",
+                    8 + step
+                );
+                assert!(ctx.eval::<(), _>(src).is_err());
+                let caught = ctx.catch();
+                let message = caught.as_exception().and_then(|e| e.message());
+                assert_eq!(
+                    message.as_deref(),
+                    Some("out of memory"),
+                    "step {step}: {caught:?}"
+                );
+            });
+        }
+    }
+
+    #[test]
     fn set_max_stack_size_large_values() {
         let rt = Runtime::new().unwrap();
         rt.set_max_stack_size(usize::MAX);

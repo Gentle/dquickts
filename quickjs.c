@@ -10102,8 +10102,15 @@ JSValue JS_ThrowOutOfMemory(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
     if (!rt->in_out_of_memory) {
+        /* The error object needs memory too: at the limit it could not be
+           built and the exception would stay null, so the embedder could not
+           tell an exhausted heap from 'throw null'. Build it above the
+           limit; it is small. */
+        size_t limit = rt->malloc_ctx.malloc_state.malloc_limit;
         rt->in_out_of_memory = TRUE;
+        rt->malloc_ctx.malloc_state.malloc_limit = (size_t)-1;
         JS_ThrowInternalError(ctx, "out of memory");
+        rt->malloc_ctx.malloc_state.malloc_limit = limit;
         rt->in_out_of_memory = FALSE;
     }
     return JS_EXCEPTION;
