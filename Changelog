@@ -24,6 +24,13 @@ unreleased:
   JS_GetHostWords(), JS_SetScrubFreed(), JS_GetContexts(),
   JS_ResetTimeOrigin(), JS_ImageObstacle()): what a host needs to copy
   the memory of a runtime into another region of address space
+- dtoa.c no longer includes <setjmp.h>, which it doesn't use: the wasip2
+  header of WASI SDK 33 refuses to be included without the exception
+  handling proposal, so a wasip2 build failed
+- WASI builds leave out Atomics and the stack check, as Emscripten builds
+  do: WASI has no threads (Atomics pulled in pthread imports that can't
+  work there), and the stack check misjudged the stack of an engine built
+  as a shared wasm module, so that every eval threw
 - JS_AbandonSuspended(): discards the suspended execution without
   running its catch/finally clauses or disposing its 'using' resources,
   so that a runtime restored from a snapshot holding a suspended call

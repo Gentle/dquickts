@@ -267,6 +267,21 @@ fn main() {
         bindgen_cflags,
     );
 
+    // External-QuickJS mode, for a wasm guest that imports the engine from a
+    // separate side module (`libquickjs.so`) at compose time instead of carrying
+    // its own copy: RQUICKJS_EXTERN_QUICKJS names the directory holding it, and
+    // the `JS_*` symbols become imports. Only for wasi: the variable is set
+    // process-wide during a guest build, and a host build of this crate (pulled in
+    // by `rquickjs-macro`) must still compile QuickJS statically.
+    println!("cargo:rerun-if-env-changed=RQUICKJS_EXTERN_QUICKJS");
+    if target_os == "wasi" {
+        if let Ok(dir) = env::var("RQUICKJS_EXTERN_QUICKJS") {
+            println!("cargo:rustc-link-search=native={dir}");
+            println!("cargo:rustc-link-lib=dylib=quickjs");
+            return;
+        }
+    }
+
     for (name, value) in &defines {
         builder.define(name, *value);
     }
