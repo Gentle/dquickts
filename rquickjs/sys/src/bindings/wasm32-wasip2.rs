@@ -2285,6 +2285,15 @@ unsafe extern "C" {
     pub fn JS_ImageObstacle(rt: *mut JSRuntime) -> *const ::core::ffi::c_char;
 }
 unsafe extern "C" {
+    pub fn JS_AbandonRuntime(rt: *mut JSRuntime);
+}
+unsafe extern "C" {
+    pub fn JS_ForgetHostObjects(rt: *mut JSRuntime);
+}
+unsafe extern "C" {
+    pub fn JS_GetHostFinalCount(rt: *mut JSRuntime) -> i64;
+}
+unsafe extern "C" {
     pub fn JS_GetScriptOrModuleName(
         ctx: *mut JSContext,
         n_stack_levels: ::core::ffi::c_int,

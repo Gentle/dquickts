@@ -64,6 +64,7 @@ pub struct Region {
     base: *mut u8,
     size: usize,
     owned: bool,
+    release: Option<Box<dyn FnOnce(usize, usize) + Send>>,
 }
 
 unsafe impl Send for Region {}
@@ -97,6 +98,7 @@ impl Region {
             base: base as *mut u8,
             size,
             owned: true,
+            release: None,
         };
         unsafe { region.init() };
         Ok(region)
@@ -116,6 +118,7 @@ impl Region {
             base: base as *mut u8,
             size,
             owned: false,
+            release: None,
         };
         region.init();
         Ok(region)
@@ -130,6 +133,14 @@ impl Region {
             scrub: 0,
             free: [0; CLASSES],
         });
+    }
+
+    /// Calls `release` with the region's base and size when the region is dropped (with its
+    /// runtime), instead of unmapping it: to keep regions mapped for later runtimes (see
+    /// [`Region::adopt`]).
+    pub fn on_release(mut self, release: impl FnOnce(usize, usize) + Send + 'static) -> Self {
+        self.release = Some(Box::new(release));
+        self
     }
 
     /// The address the region starts at.
@@ -154,7 +165,9 @@ impl Region {
 
 impl Drop for Region {
     fn drop(&mut self) {
-        if self.owned {
+        if let Some(release) = self.release.take() {
+            release(self.base as usize, self.size);
+        } else if self.owned {
             unsafe { libc::munmap(self.base.cast(), self.size) };
         }
     }
@@ -243,6 +256,56 @@ pub fn runtime(region: Region) -> Result<AsyncRuntime> {
     unsafe { qjs::JS_SetScrubFreed(lock.runtime.rt.as_ptr(), 1) };
     drop(lock);
     Ok(rt)
+}
+
+/// Ends `runtime`, which lives in a [`Region`], without freeing its memory object by object:
+/// runs only what frees resources outside of the region (the finalizers of Rust class objects,
+/// the free functions of ArrayBuffers the host made, runtime finalizers), after which freeing a
+/// value or a context does nothing. The region goes with the runtime once its last handle is
+/// dropped, and those handles must not be used for anything else.
+pub async fn abandon(runtime: &AsyncRuntime) -> Result<()> {
+    let lock = runtime.inner.lock().await;
+    let rt = lock.runtime.rt.as_ptr();
+    unsafe {
+        region_of(rt)?;
+        qjs::JS_AbandonRuntime(rt);
+    }
+    Ok(())
+}
+
+/// How many live objects of `runtime` [`abandon`] would finalize (Rust class objects, C closures
+/// and ArrayBuffers of the host), not counting those of the heap image it was copied from.
+pub fn host_objects(runtime: &AsyncRuntime) -> Option<i64> {
+    let lock = runtime.inner.try_lock()?;
+    Some(unsafe { qjs::JS_GetHostFinalCount(lock.runtime.rt.as_ptr()) })
+}
+
+/// [`abandon`] for a runtime whose lock is free (no JS is running and nothing waits for it), as
+/// when its last user lets go of it: fails if the lock is taken.
+pub fn abandon_now(runtime: &AsyncRuntime) -> Result<()> {
+    let lock = runtime
+        .inner
+        .try_lock()
+        .ok_or_else(|| image_err("the runtime is in use"))?;
+    let rt = lock.runtime.rt.as_ptr();
+    unsafe {
+        region_of(rt)?;
+        qjs::JS_AbandonRuntime(rt);
+    }
+    Ok(())
+}
+
+/// The bytes of the region at `base` its allocator has handed out so far, freed ones included:
+/// what a reused region still has in use, at most.
+///
+/// # Safety
+/// `base` must be the base of a region that is mapped.
+pub unsafe fn region_used(base: usize) -> usize {
+    let state = &*(base as *const State);
+    if state.magic != MAGIC {
+        return 0;
+    }
+    state.top - base
 }
 
 /// The region a runtime made with a [`Region`] lives in, as `(base, used bytes, size)`.
@@ -372,6 +435,13 @@ impl HeapImage {
         };
         if sa.used != sb.used || sa.size != sb.size {
             return Err(image_err("the runtimes use different amounts of memory"));
+        }
+        // What either holds is the image's own, and holds nothing outside of the region (or the
+        // comparison fails): an abandon of a copy needs to look only for the objects created
+        // since. The sources are best dropped, not abandoned, afterwards.
+        unsafe {
+            qjs::JS_ForgetHostObjects(lock_a.runtime.rt.as_ptr());
+            qjs::JS_ForgetHostObjects(lock_b.runtime.rt.as_ptr());
         }
         if sa.rt as usize - sa.base != sb.rt as usize - sb.base
             || sa.host_words != sb.host_words
@@ -637,9 +707,11 @@ mod test {
     use super::*;
     use crate::CatchResultExt;
 
-    const SIZE: usize = 64 << 20;
+    pub(super) const SIZE: usize = 64 << 20;
 
-    async fn booted(slot: usize) -> (AsyncRuntime, AsyncContext, Persistent<Value<'static>>) {
+    pub(super) async fn booted(
+        slot: usize,
+    ) -> (AsyncRuntime, AsyncContext, Persistent<Value<'static>>) {
         let rt = runtime(Region::reserve(slot, SIZE).unwrap()).unwrap();
         let ctx = AsyncContext::full(&rt).await.unwrap();
         let root = ctx
@@ -735,5 +807,133 @@ mod test {
         )
         .await;
         assert!(matches!(res, Err(Error::Image(_))));
+    }
+}
+
+#[cfg(test)]
+mod abandon_test {
+    use super::test::{booted, SIZE};
+    use super::*;
+    use crate::{
+        class::{Trace, Tracer},
+        Class, JsLifetime,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    struct Guard(Arc<AtomicUsize>);
+
+    unsafe impl<'js> JsLifetime<'js> for Guard {
+        type Changed<'to> = Guard;
+    }
+
+    impl<'js> Trace<'js> for Guard {
+        fn trace<'a>(&self, _tracer: Tracer<'a, 'js>) {}
+    }
+
+    impl<'js> crate::class::JsClass<'js> for Guard {
+        const NAME: &'static str = "Guard";
+        type Mutable = crate::class::Readable;
+        fn constructor(_: &Ctx<'js>) -> Result<Option<crate::function::Constructor<'js>>> {
+            Ok(None)
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn abandon_of_a_copy_finds_what_it_made() {
+        let (rt_a, ctx_a, root_a) = booted(130).await;
+        let (rt_b, ctx_b, root_b) = booted(131).await;
+        let image = HeapImage::capture(
+            ImageSource {
+                runtime: &rt_a,
+                contexts: core::slice::from_ref(&ctx_a),
+                roots: core::slice::from_ref(&root_a),
+            },
+            ImageSource {
+                runtime: &rt_b,
+                contexts: core::slice::from_ref(&ctx_b),
+                roots: core::slice::from_ref(&root_b),
+            },
+        )
+        .await
+        .unwrap();
+        let copy = image
+            .instantiate(Region::reserve(132, SIZE).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(host_objects(&copy.runtime), Some(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let d = dropped.clone();
+        let ctx = copy.contexts[0].clone();
+        ctx.async_with(async |ctx| {
+            let g = Class::instance(ctx.clone(), Guard(d.clone())).unwrap();
+            ctx.globals().set("g", g).unwrap();
+            ctx.eval::<(), _>("globalThis.junk = Array.from({ length: 5000 }, (_, i) => ({ i }))")
+                .unwrap();
+            let g = Class::instance(ctx.clone(), Guard(d.clone())).unwrap();
+            ctx.globals().set("h", g).unwrap();
+            // a dropped one is no longer looked for
+            drop(Class::instance(ctx.clone(), Guard(d.clone())).unwrap());
+        })
+        .await;
+        copy.runtime.run_gc().await;
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(host_objects(&copy.runtime), Some(2));
+        abandon(&copy.runtime).await.unwrap();
+        assert_eq!(dropped.load(Ordering::SeqCst), 3);
+        drop(ctx);
+        drop(copy);
+        assert_eq!(dropped.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn abandon_runs_host_finalizers_only() {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let released = Arc::new(AtomicUsize::new(0));
+        let r = released.clone();
+        let region = Region::reserve(120, 64 << 20)
+            .unwrap()
+            .on_release(move |base, size| {
+                r.fetch_add(1, Ordering::SeqCst);
+                unsafe { libc::munmap(base as *mut _, size) };
+            });
+        let rt = AsyncRuntime::new_with_alloc(region).unwrap();
+        let ctx = AsyncContext::full(&rt).await.unwrap();
+        let d = dropped.clone();
+        let kept = ctx
+            .async_with(async |ctx| {
+                for _ in 0..3 {
+                    let g = Class::instance(ctx.clone(), Guard(d.clone())).unwrap();
+                    ctx.globals()
+                        .set(alloc::format!("g{}", d.load(Ordering::SeqCst)), g)
+                        .unwrap();
+                }
+                ctx.globals()
+                    .set("g", Class::instance(ctx.clone(), Guard(d.clone())).unwrap())
+                    .unwrap();
+                ctx.eval::<(), _>(
+                    "globalThis.junk = Array.from({ length: 10000 }, (_, i) => ({ i }))",
+                )
+                .unwrap();
+                Persistent::save(&ctx, ctx.globals().get::<_, Value>("junk").unwrap())
+            })
+            .await;
+        abandon(&rt).await.unwrap();
+        // every Rust object was finalized once, by the abandon
+        assert_eq!(dropped.load(Ordering::SeqCst), 4);
+        drop(kept);
+        drop(ctx);
+        assert_eq!(released.load(Ordering::SeqCst), 0);
+        drop(rt);
+        assert_eq!(dropped.load(Ordering::SeqCst), 4);
+        assert_eq!(released.load(Ordering::SeqCst), 1);
     }
 }

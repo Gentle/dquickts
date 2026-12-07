@@ -2,6 +2,9 @@ unreleased:
 - pointers (shapes, Map keys of objects, snapshots) are hashed by their
   low 32 bits only, so that a heap at a base 4 GiB away lays out its hash
   tables alike
+- JS_AbandonRuntime(), JS_ForgetHostObjects(), JS_GetHostFinalCount():
+  tear a runtime down without freeing its memory, which the host
+  releases at once (heap images)
 - heap images (JS_SaveRuntimeHostFields(), JS_LoadRuntimeHostFields(),
   JS_GetHostWords(), JS_SetScrubFreed(), JS_GetContexts(),
   JS_ResetTimeOrigin(), JS_ImageObstacle()): what a host needs to copy

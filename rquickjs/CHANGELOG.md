@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `image::abandon`, `image::abandon_now`, `image::region_used`, `image::host_objects` and `Region::on_release`: tear a runtime in a region down without freeing it object by object, and hand the region back to a pool.
 - `image` feature (unix, 64-bit) and `rquickjs::image`: `Region`, a range of address space with an allocator whose state lives in it, and `HeapImage`, a runtime in a region captured as bytes and instantiated in another region by copying them and moving its pointers along, far cheaper than restoring a snapshot.
 - `Runtime::suspender` / `Suspender`, `Error::Suspended`, `Ctx::resume`, `Ctx::resume_with` and `Runtime::is_suspended`: suspend a running execution and continue it later.
 - `rquickjs::snapshot`: `Ctx::write_snapshot` (full, base and delta snapshots), `Runtime::read_snapshot`, `Runtime::drop_snapshot_base`, `SnapshotHost` (natives and `Persist` classes) and the optional `snapshot()`/`restore()` builtins with `Error::Restore`.

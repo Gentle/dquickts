@@ -1688,6 +1688,19 @@ runtimes apart. @code{JS_ImageObstacle()} tells why the memory of a
 runtime cannot be an image now: a snapshot base, runtime finalizers,
 pending jobs or a running or suspended execution.
 
+@code{JS_AbandonRuntime()} tears a runtime down without freeing its
+memory, which the host then releases at once with its region: it runs
+only what frees resources outside of that memory (the finalizers of the
+host's classes, the opaque finalizers of C closures, the free functions
+of the host's ArrayBuffers and the runtime finalizers), and every later
+free is a no-op, @code{JS_FreeRuntime()} included. The engine counts the
+objects which hold such resources, so the abandon looks for them from
+the newest object on and stops once it found them all.
+@code{JS_ForgetHostObjects()} uncounts the objects of a runtime captured
+as an image, which hold nothing outside of it, so that in a copy only
+the objects created since are looked for; @code{JS_GetHostFinalCount()}
+gives the count.
+
 The engine hashes pointers (shapes, @code{Map} keys, snapshots) by
 their low 32 bits, so that hash tables keep their layout in regions
 which are 4 GiB apart.

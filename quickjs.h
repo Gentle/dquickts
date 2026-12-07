@@ -1881,6 +1881,20 @@ void JS_ResetTimeOrigin(JSContext *ctx);
    execution, all of which point outside of it or are bound to their
    moment. */
 const char *JS_ImageObstacle(JSRuntime *rt);
+/* Tear 'rt' down without freeing its memory, which the host releases
+   at once (with the region it was allocated from): run what frees
+   resources outside of that memory (the finalizers of the host's
+   classes, the C closures' opaque finalizers, the free functions of
+   the host's ArrayBuffers and the runtime finalizers) and make every
+   later free a no-op, JS_FreeRuntime() included. The runtime must not
+   be used any more but to free values and contexts. */
+void JS_AbandonRuntime(JSRuntime *rt);
+/* Before capturing 'rt' as a heap image: its objects hold nothing outside
+   of its memory (or the capture fails), so JS_AbandonRuntime() can skip
+   them in a copy and look only for the objects created since. */
+void JS_ForgetHostObjects(JSRuntime *rt);
+/* The number of live objects JS_AbandonRuntime() would look for. */
+int64_t JS_GetHostFinalCount(JSRuntime *rt);
 
 /* only exported for os.Worker() */
 JSAtom JS_GetScriptOrModuleName(JSContext *ctx, int n_stack_levels);
