@@ -566,19 +566,31 @@ pub(crate) unsafe fn alloc_cell<T>(
     rt: *mut qjs::JSRuntime,
     cell: ClassCell<T>,
 ) -> crate::Result<NonNull<ClassCell<()>>> {
-    if mem::align_of::<ClassCell<T>>() > mem::align_of::<usize>() {
-        return Ok(NonNull::new_unchecked(Box::into_raw(Box::new(cell))).cast());
-    }
-    let ptr = qjs::js_malloc_rt(rt, mem::size_of::<ClassCell<T>>() as _) as *mut ClassCell<T>;
-    let Some(ptr) = NonNull::new(ptr) else {
-        return Err(crate::Error::Allocation);
+    #[cfg(feature = "image")]
+    let instance = !cell.v_table.is_of_class::<RustFunction<'static>>();
+    let ptr = if mem::align_of::<ClassCell<T>>() > mem::align_of::<usize>() {
+        NonNull::new_unchecked(Box::into_raw(Box::new(cell)))
+    } else {
+        let ptr = qjs::js_malloc_rt(rt, mem::size_of::<ClassCell<T>>() as _) as *mut ClassCell<T>;
+        let Some(ptr) = NonNull::new(ptr) else {
+            return Err(crate::Error::Allocation);
+        };
+        ptr.as_ptr().write(cell);
+        ptr
     };
-    ptr.as_ptr().write(cell);
+    #[cfg(feature = "image")]
+    if instance {
+        Opaque::from_runtime_ptr(rt).count_class_instance(1);
+    }
     Ok(ptr.cast())
 }
 
 /// Drops and frees a cell made by [`alloc_cell`] in the runtime `rt`.
 pub(crate) unsafe fn free_cell<T>(rt: *mut qjs::JSRuntime, cell: NonNull<ClassCell<T>>) {
+    #[cfg(feature = "image")]
+    if !cell.as_ref().v_table.is_of_class::<RustFunction<'static>>() {
+        Opaque::from_runtime_ptr(rt).count_class_instance(-1);
+    }
     if mem::align_of::<ClassCell<T>>() > mem::align_of::<usize>() {
         drop(Box::from_raw(cell.as_ptr()));
         return;

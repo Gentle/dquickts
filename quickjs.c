@@ -296,6 +296,8 @@ typedef struct {
     /* callbacks to the host malloc */
     JSMallocFunctions mf;
     JSMallocState malloc_state;
+    /* zero small blocks when they are freed (see JS_SetScrubFreed()) */
+    BOOL scrub_freed;
 } JSMallocContext;
 
 /* end JS Malloc */
@@ -1921,6 +1923,8 @@ static void __js_free(JSMallocContext *s, void *ptr)
         unsigned int block_size_idx = b->block_size_idx;
         unsigned int block_size = js_malloc_block_sizes[block_size_idx];
         JSMallocArena *ar = (JSMallocArena *)((uint8_t *)b - block_size * block_idx - sizeof(JSMallocArena));
+        if (unlikely(s->scrub_freed))
+            memset(b->user_data, 0, block_size - offsetof(JSMallocBlockHeader, user_data));
         b->u.free_next = ar->first_free_block;
         ar->first_free_block = block_idx;
 #ifdef JS_MALLOC_USE_ITER
@@ -61377,6 +61381,160 @@ static void js_random_init(JSContext *ctx)
     /* the state must be non zero */
     if (ctx->random_state == 0)
         ctx->random_state = 1;
+}
+
+struct JSRuntimeHostFields {
+    void *malloc_opaque;
+    const char *rt_info;
+    JSInterruptHandler *interrupt_handler;
+    void *interrupt_opaque;
+    JSHostPromiseRejectionTracker *host_promise_rejection_tracker;
+    void *host_promise_rejection_tracker_opaque;
+    JSPromiseHook *promise_hook;
+    void *promise_hook_opaque;
+    BOOL module_normalize_has_attr;
+    JSModuleNormalizeFunc *module_normalize_func;
+    BOOL module_loader_has_attr;
+    JSModuleLoaderFunc *module_loader_func;
+    JSModuleCheckSupportedImportAttributes *module_check_attrs;
+    void *module_loader_opaque;
+    BOOL can_block;
+    JSSharedArrayBufferFunctions sab_funcs;
+    const JSStructuredCloneHost *sc_host;
+    void *sc_host_opaque;
+    void *user_opaque;
+    /* of the thread which runs the runtime */
+    uintptr_t stack_top;
+};
+
+size_t JS_GetRuntimeHostFieldsSize(void)
+{
+    return sizeof(JSRuntimeHostFields);
+}
+
+void JS_SaveRuntimeHostFields(JSRuntime *rt, JSRuntimeHostFields *f)
+{
+    f->malloc_opaque = rt->malloc_ctx.malloc_state.opaque;
+    f->rt_info = rt->rt_info;
+    f->interrupt_handler = rt->interrupt_handler;
+    f->interrupt_opaque = rt->interrupt_opaque;
+    f->host_promise_rejection_tracker = rt->host_promise_rejection_tracker;
+    f->host_promise_rejection_tracker_opaque = rt->host_promise_rejection_tracker_opaque;
+    f->promise_hook = rt->promise_hook;
+    f->promise_hook_opaque = rt->promise_hook_opaque;
+    f->module_normalize_has_attr = rt->module_normalize_has_attr;
+    f->module_normalize_func = rt->normalize_u.module_normalize_func;
+    f->module_loader_has_attr = rt->module_loader_has_attr;
+    f->module_loader_func = rt->u.module_loader_func;
+    f->module_check_attrs = rt->module_check_attrs;
+    f->module_loader_opaque = rt->module_loader_opaque;
+    f->can_block = rt->can_block;
+    f->sab_funcs = rt->sab_funcs;
+    f->sc_host = rt->sc_host;
+    f->sc_host_opaque = rt->sc_host_opaque;
+    f->user_opaque = rt->user_opaque;
+    f->stack_top = rt->stack_top;
+}
+
+void JS_LoadRuntimeHostFields(JSRuntime *rt, const JSRuntimeHostFields *f)
+{
+    rt->malloc_ctx.malloc_state.opaque = f->malloc_opaque;
+    rt->rt_info = f->rt_info;
+    rt->interrupt_handler = f->interrupt_handler;
+    rt->interrupt_opaque = f->interrupt_opaque;
+    rt->host_promise_rejection_tracker = f->host_promise_rejection_tracker;
+    rt->host_promise_rejection_tracker_opaque = f->host_promise_rejection_tracker_opaque;
+    rt->promise_hook = f->promise_hook;
+    rt->promise_hook_opaque = f->promise_hook_opaque;
+    rt->module_normalize_has_attr = f->module_normalize_has_attr;
+    rt->normalize_u.module_normalize_func = f->module_normalize_func;
+    rt->module_loader_has_attr = f->module_loader_has_attr;
+    rt->u.module_loader_func = f->module_loader_func;
+    rt->module_check_attrs = f->module_check_attrs;
+    rt->module_loader_opaque = f->module_loader_opaque;
+    rt->can_block = f->can_block;
+    rt->sab_funcs = f->sab_funcs;
+    rt->sc_host = f->sc_host;
+    rt->sc_host_opaque = f->sc_host_opaque;
+    rt->user_opaque = f->user_opaque;
+    rt->stack_top = f->stack_top;
+    update_stack_limit(rt);
+}
+
+int JS_GetHostWords(JSRuntime *rt, void **words, int max)
+{
+    int n = 0;
+    struct list_head *el;
+#define HOST_WORD(p) do { if (n < max) words[n] = (void *)(p); n++; } while (0)
+    HOST_WORD(&rt->malloc_ctx.malloc_state.opaque);
+    HOST_WORD(&rt->rt_info);
+    HOST_WORD(&rt->interrupt_handler);
+    HOST_WORD(&rt->interrupt_opaque);
+    HOST_WORD(&rt->host_promise_rejection_tracker);
+    HOST_WORD(&rt->host_promise_rejection_tracker_opaque);
+    HOST_WORD(&rt->promise_hook);
+    HOST_WORD(&rt->promise_hook_opaque);
+    HOST_WORD(&rt->normalize_u.module_normalize_func);
+    HOST_WORD(&rt->u.module_loader_func);
+    HOST_WORD(&rt->module_check_attrs);
+    HOST_WORD(&rt->module_loader_opaque);
+    HOST_WORD(&rt->sab_funcs.sab_alloc);
+    HOST_WORD(&rt->sab_funcs.sab_free);
+    HOST_WORD(&rt->sab_funcs.sab_dup);
+    HOST_WORD(&rt->sab_funcs.sab_opaque);
+    HOST_WORD(&rt->sc_host);
+    HOST_WORD(&rt->sc_host_opaque);
+    HOST_WORD(&rt->user_opaque);
+    HOST_WORD(&rt->stack_top);
+    HOST_WORD(&rt->stack_limit);
+    list_for_each(el, &rt->context_list) {
+        JSContext *ctx = list_entry(el, JSContext, link);
+        HOST_WORD(&ctx->user_opaque);
+        HOST_WORD(&ctx->time_origin);
+        HOST_WORD(&ctx->time_origin_ns);
+        /* seeded at random in a new context: the host gives each copy a
+           seed of its own anyway */
+        HOST_WORD(&ctx->random_state);
+    }
+#undef HOST_WORD
+    return n;
+}
+
+void JS_SetScrubFreed(JSRuntime *rt, BOOL enable)
+{
+    rt->malloc_ctx.scrub_freed = enable;
+}
+
+int JS_GetContexts(JSRuntime *rt, JSContext **ctxs, int max)
+{
+    int n = 0;
+    struct list_head *el;
+    list_for_each(el, &rt->context_list) {
+        if (n < max)
+            ctxs[n] = list_entry(el, JSContext, link);
+        n++;
+    }
+    return n;
+}
+
+static void js_performance_init(JSContext *ctx);
+
+void JS_ResetTimeOrigin(JSContext *ctx)
+{
+    js_performance_init(ctx);
+}
+
+const char *JS_ImageObstacle(JSRuntime *rt)
+{
+    if (rt->snapshot_base)
+        return "the runtime has a snapshot base";
+    if (rt->finalizers)
+        return "the runtime has runtime finalizers";
+    if (!list_empty(&rt->job_list))
+        return "the runtime has pending jobs";
+    if (rt->current_stack_frame || rt->suspending_call)
+        return "the runtime is running or suspended";
+    return NULL;
 }
 
 static JSValue js_math_random(JSContext *ctx, JSValueConst this_val,

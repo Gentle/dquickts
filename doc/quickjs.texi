@@ -1665,6 +1665,33 @@ another thread and for host-class objects with opaque data when no
 input: truncated or mismatched snapshots are rejected, malicious ones
 are not detected.
 
+@subsection Heap images
+
+A host whose allocator places all the memory of a runtime in a region
+of its own can copy that memory into another region and move its
+pointers along, which is much faster than restoring a snapshot. The
+engine provides what such a copy needs; the regions, the comparison
+which finds the pointers and the copy are the host's (the
+@code{image} feature of rquickjs implements them).
+
+@code{JS_SaveRuntimeHostFields()} and @code{JS_LoadRuntimeHostFields()}
+save the fields of a runtime which belong to the host (the allocator's
+opaque, the callbacks and opaques it set, the user opaque and the stack
+top of the thread running it) and set them in a copy.
+@code{JS_GetHostWords()} gives the addresses of the words which differ
+between two runtimes that are otherwise alike (host fields, time
+origins, @code{Math.random()} states), @code{JS_GetContexts()} the
+contexts of a runtime and @code{JS_ResetTimeOrigin()} starts a new
+@code{performance.now()} origin in a copy. @code{JS_SetScrubFreed()}
+zeroes the blocks the engine frees, so that leftovers do not tell two
+runtimes apart. @code{JS_ImageObstacle()} tells why the memory of a
+runtime cannot be an image now: a snapshot base, runtime finalizers,
+pending jobs or a running or suspended execution.
+
+The engine hashes pointers (shapes, @code{Map} keys, snapshots) by
+their low 32 bits, so that hash tables keep their layout in regions
+which are 4 GiB apart.
+
 @subsection Structured clone
 
 The global @code{structuredClone(value, @{ transfer @})} of every context

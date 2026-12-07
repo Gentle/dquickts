@@ -1845,6 +1845,43 @@ void JS_DropSnapshotBase(JSRuntime *rt);
 /* free the arrays of 'res' (not the contexts and values it references) */
 void JS_FreeSnapshotResult(JSRuntime *rt, JSSnapshotResult *res);
 
+/* Heap images: the memory of a runtime whose allocator places it in a
+   region of its own, copied into another region and its pointers moved
+   along by the host. Everything in that memory but the host fields of
+   the runtime and of its contexts belongs to the image. */
+
+/* The host fields of a runtime: its allocator's opaque (not its
+   counters nor its limit), the callbacks and opaques the host set, its
+   info, its user opaque and the stack top of the thread running it (the
+   stack limit is computed again when they are loaded). */
+typedef struct JSRuntimeHostFields JSRuntimeHostFields;
+size_t JS_GetRuntimeHostFieldsSize(void);
+/* copy the host fields of 'rt' to 'fields' (JS_GetRuntimeHostFieldsSize()
+   bytes) */
+void JS_SaveRuntimeHostFields(JSRuntime *rt, JSRuntimeHostFields *fields);
+/* set the host fields of 'rt', whose memory was replaced by an image,
+   to saved ones */
+void JS_LoadRuntimeHostFields(JSRuntime *rt, const JSRuntimeHostFields *fields);
+/* The addresses of the words of 'rt' and of its contexts which hold host
+   fields (and the time origins and Math.random() states), which differ between two runtimes that
+   are otherwise alike. Return their number (at most 'max' are stored). */
+int JS_GetHostWords(JSRuntime *rt, void **words, int max);
+/* Zero the small blocks the engine frees from now on ('enable'), so
+   that freed memory holds no leftovers which differ between two
+   runtimes that are otherwise alike (large blocks go to the host's
+   allocator, which does the same for them). */
+void JS_SetScrubFreed(JSRuntime *rt, JS_BOOL enable);
+/* the contexts of 'rt' in creation order (at most 'max'); return their
+   number */
+int JS_GetContexts(JSRuntime *rt, JSContext **ctxs, int max);
+/* start a new time origin: performance.now() is 0 now */
+void JS_ResetTimeOrigin(JSContext *ctx);
+/* Return NULL if the memory of 'rt' can be an image now, or why not: it
+   has a snapshot base, runtime finalizers, pending jobs or a suspended
+   execution, all of which point outside of it or are bound to their
+   moment. */
+const char *JS_ImageObstacle(JSRuntime *rt);
+
 /* only exported for os.Worker() */
 JSAtom JS_GetScriptOrModuleName(JSContext *ctx, int n_stack_levels);
 /* only exported for os.Worker() */

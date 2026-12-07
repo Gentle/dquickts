@@ -1,0 +1,739 @@
+//! Heap images: a runtime copied as memory.
+//!
+//! A runtime made with a [`Region`] as its allocator keeps all of its memory, its own
+//! `JSRuntime` and the allocator's state included, in one range of address space. Two such
+//! runtimes which went through the same steps (restoring the same snapshot, say) hold the same
+//! bytes, but for the pointers into their regions and a few host fields. [`HeapImage::capture`]
+//! compares them and keeps the bytes of one with the places of its pointers, and
+//! [`HeapImage::instantiate`] copies those bytes into another region, moves the pointers along
+//! and sets the host fields of a new runtime: far cheaper than restoring a snapshot.
+//!
+//! Regions sit 4 GiB apart ([`REGION_ALIGN`]), so the pointers of two copies only differ in
+//! their high 32 bits, and the engine hashes pointers by their low 32 bits: hash tables keep
+//! their layout from copy to copy.
+
+use alloc::{boxed::Box, vec::Vec};
+use core::{ffi::CStr, mem, ptr, ptr::NonNull};
+
+use crate::{
+    allocator::Allocator,
+    qjs,
+    runtime::{opaque::ImageState, AsyncRuntime},
+    snapshot::SnapshotHost,
+    AsyncContext, Ctx, Error, Object, Persistent, Result, Value,
+};
+
+/// The alignment, and the distance, of regions.
+pub const REGION_ALIGN: usize = 1 << 32;
+
+/// Where the address space of region slot 0 starts.
+const REGIONS_START: usize = 0x2000_0000_0000;
+
+/// The most regions [`Region::reserve`] places.
+pub const MAX_SLOTS: usize = 0x2000;
+
+const MAGIC: u64 = u64::from_le_bytes(*b"rqjsregn");
+
+/// Size classes of blocks: powers of two from `1 << MIN_CLASS` bytes.
+const MIN_CLASS: usize = 5;
+const CLASSES: usize = 33;
+const HEADER: usize = 16;
+
+/// The allocator's state, at the start of its region (so that it is copied with it). The
+/// addresses in it are absolute: they are pointers into the region like any other.
+#[repr(C)]
+struct State {
+    magic: u64,
+    size: usize,
+    /// The first byte never allocated.
+    top: usize,
+    /// Non-zero to zero blocks when they are freed.
+    scrub: usize,
+    /// The first free block of each size class (0 if none), whose first word links the next.
+    free: [usize; CLASSES],
+}
+
+const START: usize = (mem::size_of::<State>() + 15) & !15;
+
+/// A range of address space with an allocator in it, for a runtime whose memory can be copied
+/// (see [`AsyncRuntime::new_with_alloc`]).
+///
+/// Blocks are powers of two in size, kept on free lists by size class; memory is only returned
+/// with the region.
+pub struct Region {
+    base: *mut u8,
+    size: usize,
+    owned: bool,
+}
+
+unsafe impl Send for Region {}
+
+impl Region {
+    /// Maps `size` bytes (at most [`REGION_ALIGN`]) of fresh memory at the address of `slot`
+    /// (below [`MAX_SLOTS`]), unmapped again with the region. Fails if the address is taken.
+    pub fn reserve(slot: usize, size: usize) -> Result<Region> {
+        if slot >= MAX_SLOTS || !(1 << 20..=REGION_ALIGN).contains(&size) {
+            return Err(Error::Allocation);
+        }
+        let hint = REGIONS_START + slot * REGION_ALIGN;
+        let base = unsafe {
+            libc::mmap(
+                hint as *mut libc::c_void,
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if base == libc::MAP_FAILED {
+            return Err(Error::Allocation);
+        }
+        if base as usize != hint {
+            unsafe { libc::munmap(base, size) };
+            return Err(Error::Allocation);
+        }
+        let region = Region {
+            base: base as *mut u8,
+            size,
+            owned: true,
+        };
+        unsafe { region.init() };
+        Ok(region)
+    }
+
+    /// A region in memory the caller mapped and keeps mapped (readable and writable, aligned to
+    /// [`REGION_ALIGN`]), starting empty: whatever the memory held is ignored.
+    ///
+    /// # Safety
+    /// `base..base + size` must stay mapped, and unused by anything else, until the region is
+    /// dropped.
+    pub unsafe fn adopt(base: usize, size: usize) -> Result<Region> {
+        if !base.is_multiple_of(REGION_ALIGN) || !(1 << 20..=REGION_ALIGN).contains(&size) {
+            return Err(Error::Allocation);
+        }
+        let region = Region {
+            base: base as *mut u8,
+            size,
+            owned: false,
+        };
+        region.init();
+        Ok(region)
+    }
+
+    unsafe fn init(&self) {
+        let base = self.base as usize;
+        self.base.cast::<State>().write(State {
+            magic: MAGIC,
+            size: self.size,
+            top: base + START,
+            scrub: 0,
+            free: [0; CLASSES],
+        });
+    }
+
+    /// The address the region starts at.
+    pub fn base(&self) -> usize {
+        self.base as usize
+    }
+
+    /// Its size in bytes.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    fn state(&mut self) -> &mut State {
+        unsafe { &mut *self.base.cast::<State>() }
+    }
+
+    fn class_of(size: usize) -> usize {
+        let total = (size + HEADER).max(1 << MIN_CLASS);
+        total.next_power_of_two().trailing_zeros() as usize
+    }
+}
+
+impl Drop for Region {
+    fn drop(&mut self) {
+        if self.owned {
+            unsafe { libc::munmap(self.base.cast(), self.size) };
+        }
+    }
+}
+
+unsafe impl Allocator for Region {
+    fn alloc(&mut self, size: usize) -> *mut u8 {
+        let class = Self::class_of(size);
+        if class >= CLASSES {
+            return ptr::null_mut();
+        }
+        let end = self.base as usize + self.size;
+        let state = self.state();
+        let block = if state.free[class] != 0 {
+            let block = state.free[class];
+            state.free[class] = unsafe { *((block + HEADER) as *const usize) };
+            block
+        } else {
+            let block = state.top;
+            if end - block < 1 << class {
+                return ptr::null_mut();
+            }
+            state.top = block + (1 << class);
+            block
+        };
+        unsafe {
+            *(block as *mut usize) = class;
+            (block + HEADER) as *mut u8
+        }
+    }
+
+    fn calloc(&mut self, count: usize, size: usize) -> *mut u8 {
+        let Some(total) = count.checked_mul(size) else {
+            return ptr::null_mut();
+        };
+        let ptr = self.alloc(total);
+        if !ptr.is_null() {
+            // freed blocks, and a region used before, hold old bytes
+            unsafe { ptr::write_bytes(ptr, 0, total) };
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&mut self, ptr: *mut u8) {
+        let block = ptr as usize - HEADER;
+        let class = *(block as *const usize);
+        let state = self.state();
+        if state.scrub != 0 {
+            ptr::write_bytes(ptr, 0, (1 << class) - HEADER);
+        }
+        *(ptr as *mut usize) = state.free[class];
+        state.free[class] = block;
+    }
+
+    unsafe fn realloc(&mut self, ptr: *mut u8, new_size: usize) -> *mut u8 {
+        if ptr.is_null() {
+            return self.alloc(new_size);
+        }
+        let old = Self::usable_size(ptr);
+        if new_size <= old {
+            return ptr;
+        }
+        let new = self.alloc(new_size);
+        if !new.is_null() {
+            ptr::copy_nonoverlapping(ptr, new, old);
+            self.dealloc(ptr);
+        }
+        new
+    }
+
+    unsafe fn usable_size(ptr: *mut u8) -> usize {
+        let class = *((ptr as usize - HEADER) as *const usize);
+        (1 << class) - HEADER
+    }
+}
+
+/// A runtime in `region` (fresh from [`Region::reserve`]) to capture a [`HeapImage`] of: it
+/// zeroes the memory it frees, so that leftovers don't tell it apart from a runtime which went
+/// through the same steps.
+pub fn runtime(region: Region) -> Result<AsyncRuntime> {
+    let base = region.base();
+    unsafe { (*(base as *mut State)).scrub = 1 };
+    let rt = AsyncRuntime::new_with_alloc(region)?;
+    // no one else has the lock of a new runtime
+    let lock = rt.inner.try_lock().expect("a new runtime is not locked");
+    unsafe { qjs::JS_SetScrubFreed(lock.runtime.rt.as_ptr(), 1) };
+    drop(lock);
+    Ok(rt)
+}
+
+/// The region a runtime made with a [`Region`] lives in, as `(base, used bytes, size)`.
+unsafe fn region_of(rt: *mut qjs::JSRuntime) -> Result<(usize, usize, usize)> {
+    let base = rt as usize & !(REGION_ALIGN - 1);
+    let state = &*(base as *const State);
+    if state.magic != MAGIC {
+        return Err(Error::Image("the runtime is not in a region".into()));
+    }
+    Ok((base, state.top - base, state.size))
+}
+
+/// A JS value of an image: its pointer, if any, as an offset into the image.
+#[derive(Clone, Copy)]
+struct ImageValue {
+    ctx: usize,
+    value: qjs::JSValue,
+}
+
+/// A runtime's memory with the places of its pointers, to make copies of the runtime from
+/// (see the [module](self) documentation).
+pub struct HeapImage {
+    /// The base of the captured region: the pointers in `bytes` point into it.
+    base: usize,
+    bytes: Box<[u64]>,
+    size: usize,
+    /// The words of `bytes` which hold pointers into the region, as offsets from its base.
+    slots: Box<[u32]>,
+    rt: usize,
+    contexts: Vec<usize>,
+    roots: Vec<ImageValue>,
+    prototypes: Vec<(core::any::TypeId, Option<ImageValue>)>,
+    static_atoms: crate::runtime::opaque::StaticAtoms,
+    snapshot_natives: Option<(ImageValue, SnapshotHost)>,
+    decorators: crate::runtime::Decorators,
+}
+
+// SAFETY: an image holds bytes, offsets and a snapshot host (`Send + Sync`); the raw
+// pointers in its values are offsets into its bytes, never dereferenced as they are.
+unsafe impl Send for HeapImage {}
+unsafe impl Sync for HeapImage {}
+
+/// A runtime to capture a [`HeapImage`] of, with its contexts and the values the image keeps.
+pub struct ImageSource<'a> {
+    /// A runtime made with a [`Region`] as its allocator.
+    pub runtime: &'a AsyncRuntime,
+    /// All of its contexts, in creation order (as [`AsyncRestored`](crate::snapshot::AsyncRestored)
+    /// gives them).
+    pub contexts: &'a [AsyncContext],
+    /// Values to have again in every copy.
+    pub roots: &'a [Persistent<Value<'static>>],
+}
+
+/// A copy of the runtime of a [`HeapImage`]. Its fields drop in order: the roots and the
+/// contexts before the runtime.
+pub struct ImageInstance {
+    /// The values of [`ImageSource::roots`].
+    pub roots: Vec<Persistent<Value<'static>>>,
+    /// Its contexts, in the order of [`ImageSource::contexts`].
+    pub contexts: Vec<AsyncContext>,
+    pub runtime: AsyncRuntime,
+}
+
+fn image_err(msg: impl Into<alloc::string::String>) -> Error {
+    Error::Image(msg.into())
+}
+
+/// What capture learns of one runtime.
+struct Seen<'js> {
+    rt: *mut qjs::JSRuntime,
+    base: usize,
+    used: usize,
+    size: usize,
+    host_words: Vec<usize>,
+    contexts: Vec<usize>,
+    state: ImageState<'js>,
+}
+
+unsafe fn look(rt: *mut qjs::JSRuntime) -> Result<Seen<'static>> {
+    let (base, used, size) = region_of(rt)?;
+    let obstacle = qjs::JS_ImageObstacle(rt);
+    if !obstacle.is_null() {
+        return Err(image_err(CStr::from_ptr(obstacle).to_string_lossy()));
+    }
+    let state = crate::runtime::opaque::Opaque::from_runtime_ptr(rt)
+        .image_state()
+        .map_err(image_err)?;
+    let n = qjs::JS_GetHostWords(rt, ptr::null_mut(), 0);
+    let mut words = alloc::vec![ptr::null_mut(); n as usize];
+    qjs::JS_GetHostWords(rt, words.as_mut_ptr(), n);
+    let mut host_words: Vec<usize> = words.into_iter().map(|w| w as usize - base).collect();
+    host_words.sort_unstable();
+    let n = qjs::JS_GetContexts(rt, ptr::null_mut(), 0);
+    let mut ctxs = alloc::vec![ptr::null_mut(); n as usize];
+    qjs::JS_GetContexts(rt, ctxs.as_mut_ptr(), n);
+    let contexts = ctxs.into_iter().map(|c| c as usize - base).collect();
+    Ok(Seen {
+        rt,
+        base,
+        used,
+        size,
+        host_words,
+        contexts,
+        state,
+    })
+}
+
+/// The tag of a value whose payload is a pointer.
+fn has_ptr(v: &qjs::JSValue) -> bool {
+    (v.tag as u32) >= (qjs::JS_TAG_FIRST as u32)
+}
+
+impl HeapImage {
+    /// Captures the image of `a`, checked against `b`: a runtime in a region of the same size
+    /// which went through the same steps. Fails, keeping nothing, if they differ anywhere but in
+    /// their pointers and host fields, or if `a` holds what a copy cannot: a snapshot base,
+    /// runtime finalizers, pending jobs, spawned futures, userdata or Rust class objects other
+    /// than functions.
+    pub async fn capture(a: ImageSource<'_>, b: ImageSource<'_>) -> Result<HeapImage> {
+        let lock_a = a.runtime.inner.lock().await;
+        let lock_b = b.runtime.inner.lock().await;
+        let (sa, sb) = unsafe {
+            (
+                look(lock_a.runtime.rt.as_ptr())?,
+                look(lock_b.runtime.rt.as_ptr())?,
+            )
+        };
+        if sa.used != sb.used || sa.size != sb.size {
+            return Err(image_err("the runtimes use different amounts of memory"));
+        }
+        if sa.rt as usize - sa.base != sb.rt as usize - sb.base
+            || sa.host_words != sb.host_words
+            || sa.contexts != sb.contexts
+        {
+            return Err(image_err("the runtimes are laid out differently"));
+        }
+        let ctx_ptrs = |s: &Seen, list: &[AsyncContext]| -> Result<Vec<usize>> {
+            list.iter()
+                .map(|c| {
+                    let p = c.0.ctx().as_ptr() as usize;
+                    if p < s.base || p >= s.base + s.used {
+                        return Err(image_err("a context of another runtime"));
+                    }
+                    Ok(p - s.base)
+                })
+                .collect()
+        };
+        if ctx_ptrs(&sa, a.contexts)? != sa.contexts || ctx_ptrs(&sb, b.contexts)? != sa.contexts {
+            return Err(image_err(
+                "the contexts given are not all the runtime's contexts",
+            ));
+        }
+
+        let delta = sb.base.wrapping_sub(sa.base) as u64;
+        let n = sa.used / 8;
+        let wa = unsafe { core::slice::from_raw_parts(sa.base as *const u64, n) };
+        let wb = unsafe { core::slice::from_raw_parts(sb.base as *const u64, n) };
+        let mut slots = Vec::new();
+        let mut host = sa.host_words.iter().map(|o| o / 8).peekable();
+        for i in 0..n {
+            if host.peek() == Some(&i) {
+                host.next();
+                continue;
+            }
+            let (x, y) = (wa[i], wb[i]);
+            if x == y {
+                continue;
+            }
+            if y.wrapping_sub(x) == delta && (x as usize).wrapping_sub(sa.base) < sa.size {
+                slots.push(i as u32);
+                continue;
+            }
+            return Err(image_err(alloc::format!(
+                "the runtimes differ at offset {:#x} ({x:#x} and {y:#x})",
+                i * 8
+            )));
+        }
+
+        // the JS values the Rust side holds, as offsets
+        let in_image = |ctx: usize, v: qjs::JSValue| -> Result<ImageValue> {
+            let ctx = ctx - sa.base;
+            let mut value = v;
+            if has_ptr(&v) {
+                let p = unsafe { v.u.ptr } as usize;
+                if p.wrapping_sub(sa.base) >= sa.used {
+                    return Err(image_err("a value of another runtime"));
+                }
+                value.u.ptr = (p - sa.base) as *mut _;
+            }
+            Ok(ImageValue { ctx, value })
+        };
+        let of_object = |o: &Object| in_image(o.ctx().as_ptr() as usize, o.as_raw());
+        let roots = a
+            .roots
+            .iter()
+            .map(|r| {
+                if r.rt != sa.rt {
+                    return Err(image_err("a root of another runtime"));
+                }
+                in_image(r.value.ctx().as_ptr() as usize, r.value.as_raw())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let state = sa.state;
+        let prototypes = state
+            .prototypes
+            .iter()
+            .map(|(id, p)| Ok((*id, p.as_ref().map(of_object).transpose()?)))
+            .collect::<Result<Vec<_>>>()?;
+        let snapshot_natives = state
+            .snapshot_natives
+            .as_ref()
+            .map(|(o, host)| Ok::<_, Error>((of_object(o)?, host.clone())))
+            .transpose()?;
+
+        let ImageState {
+            prototypes: held,
+            static_atoms,
+            snapshot_natives: held_natives,
+            decorators,
+        } = state;
+        // the state holds counted copies of the values: copy the memory without them
+        drop((held, held_natives, sb.state));
+        let bytes: Box<[u64]> = wa.into();
+        drop(lock_b);
+        drop(lock_a);
+        Ok(HeapImage {
+            base: sa.base,
+            bytes,
+            size: sa.size,
+            slots: slots.into(),
+            rt: sa.rt as usize - sa.base,
+            contexts: sa.contexts,
+            roots,
+            prototypes,
+            static_atoms,
+            snapshot_natives,
+            decorators,
+        })
+    }
+
+    /// The bytes of memory the image holds.
+    pub fn len(&self) -> usize {
+        self.bytes.len() * 8
+    }
+
+    /// Whether the image holds no memory (it never does: a runtime has some).
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// Of the pages of `page` bytes the image spans, how many a copy at `base` no longer holds
+    /// as it was copied: what a copy-on-write mapping of the image would have had to copy.
+    ///
+    /// # Safety
+    /// `base` must be the base of a mapped region holding a copy of this image.
+    pub unsafe fn changed_pages(&self, base: usize, page: usize) -> (usize, usize) {
+        let delta = (base as u64).wrapping_sub(self.base as u64);
+        let words = page / 8;
+        let now = core::slice::from_raw_parts(base as *const u64, self.bytes.len());
+        let mut slots = self.slots.iter().peekable();
+        let mut changed = 0;
+        let pages = self.bytes.len().div_ceil(words);
+        for p in 0..pages {
+            let end = ((p + 1) * words).min(self.bytes.len());
+            let mut dirty = false;
+            #[allow(clippy::needless_range_loop)] // `i` indexes the image, the copy and the slots
+            for i in p * words..end {
+                let mut expected = self.bytes[i];
+                if slots.peek() == Some(&&(i as u32)) {
+                    slots.next();
+                    expected = expected.wrapping_add(delta);
+                }
+                if now[i] != expected {
+                    dirty = true;
+                }
+            }
+            changed += dirty as usize;
+        }
+        (changed, pages)
+    }
+
+    /// The number of pointers moved for each copy.
+    pub fn pointers(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// A new runtime, in `region` (of the size of the image's region), whose memory is a copy of
+    /// the image. It has none of the settings of the captured runtime that live on the host
+    /// side: its memory limit, interrupt handler, loader and so on are those of a new runtime;
+    /// its contexts start a new time origin but continue the image's `Math.random()` sequence.
+    pub async fn instantiate(&self, region: Region) -> Result<ImageInstance> {
+        if region.size() != self.size {
+            return Err(image_err("the region is not of the image's size"));
+        }
+        let base = region.base();
+        let runtime = AsyncRuntime::new_with_alloc(region)?;
+        let lock = runtime.inner.lock().await;
+        let rt = lock.runtime.rt.as_ptr();
+        if rt as usize - base != self.rt {
+            return Err(image_err("the new runtime is laid out differently"));
+        }
+        unsafe {
+            let mut fields = alloc::vec![0u64; qjs::JS_GetRuntimeHostFieldsSize().div_ceil(8)];
+            qjs::JS_SaveRuntimeHostFields(rt, fields.as_mut_ptr().cast());
+
+            // Copies the image 64 KiB at a time, relocating the pointers of each chunk while it
+            // is still in the cache: on machines with slow memory, a separate pass over the
+            // pointers costs a sixth of the copy. Only the high 32 bits of a pointer change
+            // (regions are 4 GiB apart). The slots are in ascending order.
+            const CHUNK: usize = 65536 / 8;
+            let src = self.bytes.as_ptr();
+            let dst = base as *mut u64;
+            let delta = (base as u64).wrapping_sub(self.base as u64);
+            let len = self.bytes.len();
+            let mut slots = self.slots.iter().map(|&i| i as usize).peekable();
+            let mut at = 0;
+            while at < len {
+                let end = (at + CHUNK).min(len);
+                ptr::copy_nonoverlapping(src.add(at), dst.add(at), end - at);
+                while let Some(i) = slots.next_if(|&i| i < end) {
+                    let w = dst.add(i);
+                    *w = (*w).wrapping_add(delta);
+                }
+                at = end;
+            }
+
+            qjs::JS_LoadRuntimeHostFields(rt, fields.as_ptr().cast());
+            // a copy is not captured again: it frees without zeroing
+            (*(base as *mut State)).scrub = 0;
+            qjs::JS_SetScrubFreed(rt, 0);
+            for &ctx in &self.contexts {
+                let ctx = (base + ctx) as *mut qjs::JSContext;
+                Ctx::init_opaque(NonNull::new_unchecked(ctx));
+                qjs::JS_ResetTimeOrigin(ctx);
+            }
+
+            let value = |v: &ImageValue| -> Value<'static> {
+                let ctx = mem::ManuallyDrop::into_inner(Ctx::from_ptr_uncounted(
+                    (base + v.ctx) as *mut qjs::JSContext,
+                ));
+                let mut raw = v.value;
+                if has_ptr(&raw) {
+                    raw.u.ptr = (base + raw.u.ptr as usize) as *mut _;
+                }
+                Value::from_js_value(ctx, raw)
+            };
+            let object = |v: &ImageValue| Object(value(v));
+            let opaque = lock.runtime.get_opaque();
+            opaque.set_image_state(ImageState {
+                prototypes: self
+                    .prototypes
+                    .iter()
+                    .map(|(id, p)| (*id, p.as_ref().map(object)))
+                    .collect(),
+                static_atoms: self.static_atoms.clone(),
+                snapshot_natives: self
+                    .snapshot_natives
+                    .as_ref()
+                    .map(|(o, host)| (object(o), host.clone())),
+                decorators: self.decorators,
+            });
+            let roots = self
+                .roots
+                .iter()
+                .map(|r| Persistent {
+                    rt,
+                    value: value(r),
+                })
+                .collect();
+            drop(lock);
+            let contexts = self
+                .contexts
+                .iter()
+                .map(|&ctx| {
+                    AsyncContext::from_raw(
+                        NonNull::new_unchecked((base + ctx) as *mut qjs::JSContext),
+                        runtime.clone(),
+                    )
+                })
+                .collect();
+            Ok(ImageInstance {
+                runtime,
+                contexts,
+                roots,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::CatchResultExt;
+
+    const SIZE: usize = 64 << 20;
+
+    async fn booted(slot: usize) -> (AsyncRuntime, AsyncContext, Persistent<Value<'static>>) {
+        let rt = runtime(Region::reserve(slot, SIZE).unwrap()).unwrap();
+        let ctx = AsyncContext::full(&rt).await.unwrap();
+        let root = ctx
+            .async_with(async |ctx| {
+                let value: Value = ctx
+                    .eval(
+                        r#"
+                    globalThis.counter = 0;
+                    globalThis.bump = () => ++counter;
+                    const m = new Map([[{}, 1], ["a", 2]]);
+                    globalThis.sizes = () => [m.size, Object.keys(globalThis).length];
+                    ({ greeting: "hello", list: Array.from({ length: 1000 }, (_, i) => ({ i })) })
+                    "#,
+                    )
+                    .catch(&ctx)
+                    .unwrap();
+                Persistent::save(&ctx, value)
+            })
+            .await;
+        rt.run_gc().await;
+        (rt, ctx, root)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn copies_of_a_runtime() {
+        let (rt_a, ctx_a, root_a) = booted(100).await;
+        let (rt_b, ctx_b, root_b) = booted(101).await;
+        let image = HeapImage::capture(
+            ImageSource {
+                runtime: &rt_a,
+                contexts: core::slice::from_ref(&ctx_a),
+                roots: core::slice::from_ref(&root_a),
+            },
+            ImageSource {
+                runtime: &rt_b,
+                contexts: core::slice::from_ref(&ctx_b),
+                roots: core::slice::from_ref(&root_b),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(image.pointers() > 0);
+
+        for slot in [102, 103, 102] {
+            let copy = image
+                .instantiate(Region::reserve(slot, SIZE).unwrap())
+                .await
+                .unwrap();
+            let ctx = copy.contexts.into_iter().next().unwrap();
+            let root = copy.roots.into_iter().next().unwrap();
+            let out: String = ctx
+                .async_with(async |ctx| {
+                    let root: crate::Object = root.restore(&ctx).unwrap().into_object().unwrap();
+                    ctx.globals().set("root", root).unwrap();
+                    ctx.eval::<String, _>(
+                        r#"bump(); bump();
+                    JSON.stringify([counter, root.greeting, root.list.length, root.list[999].i,
+                        sizes()[0], typeof performance.now()])"#,
+                    )
+                    .catch(&ctx)
+                    .unwrap()
+                })
+                .await;
+            assert_eq!(out, r#"[2,"hello",1000,999,2,"number"]"#);
+            copy.runtime.run_gc().await;
+            drop(ctx);
+        }
+        // the source still works
+        let n: i32 = ctx_a
+            .async_with(async |ctx| ctx.eval("bump()").unwrap())
+            .await;
+        assert_eq!(n, 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn refuses_runtimes_which_differ() {
+        let (rt_a, ctx_a, _) = booted(110).await;
+        let (rt_b, ctx_b, _) = booted(111).await;
+        ctx_b
+            .async_with(async |ctx| ctx.eval::<(), _>("globalThis.extra = [1, 2, 3]").unwrap())
+            .await;
+        let res = HeapImage::capture(
+            ImageSource {
+                runtime: &rt_a,
+                contexts: core::slice::from_ref(&ctx_a),
+                roots: &[],
+            },
+            ImageSource {
+                runtime: &rt_b,
+                contexts: core::slice::from_ref(&ctx_b),
+                roots: &[],
+            },
+        )
+        .await;
+        assert!(matches!(res, Err(Error::Image(_))));
+    }
+}

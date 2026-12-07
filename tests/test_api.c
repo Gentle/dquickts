@@ -1714,6 +1714,69 @@ static void test_unshift_queue_memory(void)
    bytecode patches), which led to crashes and assertion failures or to
    a successful compilation with a pending exception (upstream
    bellard/quickjs issues 528, 530 and 532) */
+/* what a host needs to copy a runtime as a heap image */
+static void test_image_api(void)
+{
+    JSRuntime *rt, *rt2;
+    JSContext *ctx, *ctx2, *ctxs[4], *job_ctx;
+    JSRuntimeHostFields *fields;
+    void *words[256];
+    JSValue v;
+    int n, marker;
+    double now;
+
+    rt = JS_NewRuntime();
+    ctx = JS_NewContext(rt);
+    ctx2 = JS_NewContext(rt);
+
+    /* the contexts in creation order */
+    CHECK(JS_GetContexts(rt, NULL, 0) == 2);
+    CHECK(JS_GetContexts(rt, ctxs, 4) == 2);
+    CHECK(ctxs[0] == ctx && ctxs[1] == ctx2);
+
+    /* the host words: counted without storing, then stored */
+    n = JS_GetHostWords(rt, NULL, 0);
+    CHECK(n > 0 && n <= countof(words));
+    CHECK(JS_GetHostWords(rt, words, countof(words)) == n);
+
+    /* nothing keeps a fresh runtime from being an image, a pending job does */
+    CHECK(JS_ImageObstacle(rt) == NULL);
+    v = eval_str(ctx, "Promise.resolve().then(() => {})");
+    CHECK(!JS_IsException(v));
+    JS_FreeValue(ctx, v);
+    CHECK(JS_ImageObstacle(rt) != NULL);
+    CHECK(JS_ExecutePendingJob(rt, &job_ctx) == 1);
+    CHECK(JS_ImageObstacle(rt) == NULL);
+
+    /* the host fields go from one runtime to another */
+    JS_SetRuntimeOpaque(rt, &marker);
+    fields = malloc(JS_GetRuntimeHostFieldsSize());
+    CHECK(fields != NULL);
+    JS_SaveRuntimeHostFields(rt, fields);
+    rt2 = JS_NewRuntime();
+    CHECK(JS_GetRuntimeOpaque(rt2) == NULL);
+    JS_LoadRuntimeHostFields(rt2, fields);
+    CHECK(JS_GetRuntimeOpaque(rt2) == &marker);
+    free(fields);
+    JS_FreeRuntime(rt2);
+
+    /* a new time origin */
+    JS_ResetTimeOrigin(ctx);
+    v = eval_str(ctx, "performance.now()");
+    CHECK(JS_ToFloat64(ctx, &now, v) == 0);
+    JS_FreeValue(ctx, v);
+    CHECK(now >= 0 && now < 1000);
+
+    /* freed blocks are zeroed from now on: the engine still works */
+    JS_SetScrubFreed(rt, 1);
+    CHECK(eval_bool(ctx, "let a = []; for (let i = 0; i < 1000; i++) a.push({ i }); a = null; true"));
+    JS_SetScrubFreed(rt, 0);
+
+    JS_FreeContext(ctx2);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 static void test_parser_oom(void)
 {
     static const char src_head[] =
@@ -3367,6 +3430,7 @@ int main(void)
     test_json_parse_oom();
     test_unshift_queue_memory();
     test_parser_oom();
+    test_image_api();
     test_detect_module();
     printf("test_api: OK\n");
     return 0;
