@@ -22052,6 +22052,37 @@ static JSValue js_decorator_helper(JSContext *ctx, JSValueConst a,
 #endif
 
 /* argv[] is modified if (flags & JS_CALL_FLAG_COPY_ARGV) = 0. */
+
+/* A direct call of a C function from bytecode: what JS_CallInternal()
+   does for one, without entering it. 'func_obj' is of class
+   JS_CLASS_C_FUNCTION. */
+static force_inline JSValue js_call_c_function_direct(JSContext *ctx,
+                                                      JSValueConst func_obj,
+                                                      JSValueConst this_obj,
+                                                      int argc, JSValue *argv)
+{
+    JSRuntime *rt = ctx->rt;
+    JSStackFrame *saved_caller;
+    JSValue ret_val;
+
+    if (js_poll_interrupts(ctx))
+        return JS_EXCEPTION;
+    saved_caller = rt->native_caller_frame;
+    rt->native_caller_frame = rt->current_stack_frame;
+    rt->native_call_depth++;
+    ret_val = js_call_c_function(ctx, func_obj, this_obj, argc,
+                                 (JSValueConst *)argv, JS_CALL_FLAG_DIRECT);
+    rt->native_call_depth--;
+    rt->native_caller_frame = saved_caller;
+    return ret_val;
+}
+
+static inline BOOL js_is_c_function(JSValueConst v)
+{
+    return JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT &&
+        JS_VALUE_GET_OBJ(v)->class_id == JS_CLASS_C_FUNCTION;
+}
+
 static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                JSValueConst this_obj, JSValueConst new_target,
                                int argc, JSValue *argv, int flags)
@@ -22572,9 +22603,13 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             has_call_argc:
                 call_argv = sp - call_argc;
                 sf->cur_pc = pc;
-                ret_val = JS_CallInternal(ctx, call_argv[-1], JS_UNDEFINED,
-                                          JS_UNDEFINED, call_argc, call_argv,
-                                          JS_CALL_FLAG_DIRECT);
+                if (js_is_c_function(call_argv[-1]))
+                    ret_val = js_call_c_function_direct(ctx, call_argv[-1], JS_UNDEFINED,
+                                                        call_argc, call_argv);
+                else
+                    ret_val = JS_CallInternal(ctx, call_argv[-1], JS_UNDEFINED,
+                                              JS_UNDEFINED, call_argc, call_argv,
+                                              JS_CALL_FLAG_DIRECT);
                 if (unlikely(JS_IsException(ret_val)))
                     goto exception;
                 if (opcode == OP_tail_call)
@@ -22610,9 +22645,13 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 pc += 2;
                 call_argv = sp - call_argc;
                 sf->cur_pc = pc;
-                ret_val = JS_CallInternal(ctx, call_argv[-1], call_argv[-2],
-                                          JS_UNDEFINED, call_argc, call_argv,
-                                          JS_CALL_FLAG_DIRECT);
+                if (js_is_c_function(call_argv[-1]))
+                    ret_val = js_call_c_function_direct(ctx, call_argv[-1], call_argv[-2],
+                                                        call_argc, call_argv);
+                else
+                    ret_val = JS_CallInternal(ctx, call_argv[-1], call_argv[-2],
+                                              JS_UNDEFINED, call_argc, call_argv,
+                                              JS_CALL_FLAG_DIRECT);
                 if (unlikely(JS_IsException(ret_val)))
                     goto exception;
                 if (opcode == OP_tail_call_method)

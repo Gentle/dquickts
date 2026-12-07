@@ -1,4 +1,6 @@
 unreleased:
+- faster calls of C functions from bytecode: the call opcodes call them
+  directly instead of entering JS_CallInternal()
 - JS_AbandonSuspended(): discards the suspended execution without
   running its catch/finally clauses or disposing its 'using' resources,
   so that a runtime restored from a snapshot holding a suspended call

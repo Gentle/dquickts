@@ -957,6 +957,35 @@ function test_date()
     assert(Date.UTC(2017, 9, 22, 18, 10, 11 - 1e12, 91 + 1000e12), 1508695811091);
 }
 
+/* C functions called from the call opcodes, which call them directly */
+function test_native_calls()
+{
+    var o, stack;
+    function f() { return JSON.parse("{bad"); }
+    try {
+        f();
+        assert(false);
+    } catch (e) {
+        assert(e instanceof SyntaxError);
+        stack = e.stack.split("\n");
+        assert(stack[1].trim(), "at parse (native)");
+        assert(stack[2].indexOf("at f ") >= 0, true, e.stack);
+    }
+    /* 'this' of a method call, and of a C function taken as a method */
+    assert("xy".toUpperCase(), "XY");
+    o = { m: String.prototype.toUpperCase, toString: function () { return "ab"; } };
+    assert(o.m(), "AB");
+    /* a C function in tail position */
+    function tail(a, b) { return Math.max(a, b); }
+    assert(tail(2, 5), 5);
+    /* a C function given fewer arguments than it declares */
+    assert(Math.max(), -Infinity);
+    assert(String.fromCharCode(), "");
+    /* a non-function still throws a TypeError */
+    o = { m: 1 };
+    try { o.m(); assert(false); } catch (e) { assert(e instanceof TypeError); }
+}
+
 function test_regexp()
 {
     var a, str;
@@ -1921,6 +1950,7 @@ test_json();
 test_duplicate_keys();
 test_date();
 test_regexp();
+test_native_calls();
 test_symbol();
 test_map();
 test_weak_map();
