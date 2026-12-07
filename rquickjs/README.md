@@ -19,7 +19,8 @@ Added:
   point; the call which started it returns `Error::Suspended` and `Ctx::resume()` continues it.
 - Heap snapshots (`rquickjs::snapshot`): `Ctx::write_snapshot()` saves the whole runtime
   (including a suspended execution) as a full, base or delta snapshot; `Runtime::read_snapshot()`
-  rebuilds it in another runtime or process. A `SnapshotHost` registers the Rust natives and
+  (or `AsyncRuntime::read_snapshot()` with the `futures` feature) rebuilds it in another runtime
+  or process. A `SnapshotHost` registers the Rust natives and
   classes (`Persist`) a snapshot can reference.
 - Optional script builtins (`SnapshotHost::builtins()`): `snapshot()` / `restore()`, like
   `setjmp()` / `longjmp()`, with a `Uint8Array` or a file.

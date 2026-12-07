@@ -292,7 +292,7 @@ impl<'js> Ctx<'js> {
     pub fn catch(&self) -> Value<'js> {
         unsafe {
             // the marker of a suspension is not a value: it stays until `resume()`
-            if qjs::JS_IsSuspendException(self.ctx.as_ptr()) != 0 {
+            if self.has_suspend_marker() {
                 return Value::new_undefined(self.clone());
             }
             let v = qjs::JS_GetException(self.ctx.as_ptr());
@@ -360,6 +360,12 @@ impl<'js> Ctx<'js> {
             qjs::JS_HasException(self.ctx.as_ptr()) != 0
                 && qjs::JS_IsUncatchableException(self.ctx.as_ptr()) != 0
         }
+    }
+
+    /// Returns true if the pending exception is the marker of a suspended execution, which is
+    /// not an error: it stays pending until `resume()`.
+    pub(crate) fn has_suspend_marker(&self) -> bool {
+        unsafe { qjs::JS_IsSuspendException(self.ctx.as_ptr()) != 0 }
     }
 
     /// Throws a JavaScript value as a new exception.

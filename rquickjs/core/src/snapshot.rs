@@ -347,6 +347,16 @@ pub struct Restored {
     pub roots: Vec<Persistent<Value<'static>>>,
 }
 
+/// An async runtime rebuilt by [`AsyncRuntime::read_snapshot`](crate::AsyncRuntime::read_snapshot).
+#[cfg(feature = "futures")]
+#[cfg_attr(feature = "doc-cfg", doc(cfg(feature = "futures")))]
+pub struct AsyncRestored {
+    /// The contexts of the runtime, in creation order.
+    pub contexts: Vec<crate::AsyncContext>,
+    /// The `roots` given to [`Ctx::write_snapshot`].
+    pub roots: Vec<Persistent<Value<'static>>>,
+}
+
 /// A `restore()` call of a script (see [`SnapshotHost::builtins`]), returned as
 /// [`Error::Restore`]: the execution must continue from a saved state.
 pub struct Restore {
@@ -826,7 +836,40 @@ pub(crate) fn read(
     let guard = runtime.inner.lock();
     guard.update_stack_top();
     let rt = guard.rt.as_ptr();
+    // SAFETY: the contexts come from `JS_ReadSnapshot` on this runtime, each with one reference.
+    let (contexts, roots) = read_raw(rt, host, base, delta, |ctx| unsafe {
+        Context::from_raw(ctx, runtime.clone())
+    })?;
+    Ok(Restored { contexts, roots })
+}
 
+#[cfg(feature = "futures")]
+pub(crate) async fn read_async(
+    runtime: &crate::AsyncRuntime,
+    host: &SnapshotHost,
+    base: &[u8],
+    delta: Option<&[u8]>,
+) -> Result<AsyncRestored> {
+    let guard = runtime.inner.lock().await;
+    guard.runtime.update_stack_top();
+    let rt = guard.runtime.rt.as_ptr();
+    // SAFETY: as in `read`.
+    let (contexts, roots) = read_raw(rt, host, base, delta, |ctx| unsafe {
+        crate::AsyncContext::from_raw(ctx, runtime.clone())
+    })?;
+    guard.runtime.drain_pending_free();
+    Ok(AsyncRestored { contexts, roots })
+}
+
+/// Reads a snapshot into the empty runtime `rt`, whose lock the caller holds. `wrap` takes
+/// ownership of each restored context; the wrapped contexts are returned in creation order.
+fn read_raw<C>(
+    rt: *mut qjs::JSRuntime,
+    host: &SnapshotHost,
+    base: &[u8],
+    delta: Option<&[u8]>,
+    wrap: impl Fn(NonNull<qjs::JSContext>) -> C,
+) -> Result<(Vec<C>, Vec<Persistent<Value<'static>>>)> {
     let mut records = Records::new();
     let pointers = native_pointers();
     let mut c_host = c_host(&pointers, &mut records as *mut Records as *mut c_void);
@@ -859,21 +902,18 @@ pub(crate) fn read(
     }
 
     let mut res = unsafe { res.assume_init() };
-    let contexts: Vec<Context> = (0..res.context_count as usize)
-        .map(|i| unsafe {
-            Context::from_raw(
-                NonNull::new_unchecked(*res.contexts.add(i)),
-                runtime.clone(),
-            )
-        })
+    let pointers_of_contexts: Vec<NonNull<qjs::JSContext>> = (0..res.context_count as usize)
+        .map(|i| unsafe { NonNull::new_unchecked(*res.contexts.add(i)) })
         .collect();
+    // Owned from here on, so an error below frees them.
+    let contexts: Vec<C> = pointers_of_contexts.iter().map(|ctx| wrap(*ctx)).collect();
     let raw_roots: Vec<qjs::JSValue> = (0..res.root_count as usize)
         .map(|i| unsafe { *res.roots.add(i) })
         .collect();
     unsafe { qjs::JS_FreeSnapshotResult(rt, &mut res) };
 
     // a snapshot is written by a context
-    let first = unsafe { Ctx::from_ptr(contexts[0].as_raw().as_ptr()) };
+    let first = unsafe { Ctx::from_ptr(pointers_of_contexts[0].as_ptr()) };
     let mut roots = raw_roots
         .into_iter()
         .map(|v| unsafe { Value::from_js_value(first.clone(), v) });
@@ -884,9 +924,9 @@ pub(crate) fn read(
     let roots = roots.map(|v| Persistent::save(&first, v)).collect();
     // the context which created the natives
     let realm: Object = natives.get("realm")?;
-    let realm = contexts
+    let realm = pointers_of_contexts
         .iter()
-        .map(|c| unsafe { Ctx::from_ptr(c.as_raw().as_ptr()) })
+        .map(|c| unsafe { Ctx::from_ptr(c.as_ptr()) })
         .find(|ctx| ctx.globals() == realm)
         .ok_or_else(|| Error::Snapshot("the context of the natives is missing".into()))?;
     let records = records
@@ -899,7 +939,7 @@ pub(crate) fn read(
         })
         .collect();
     attach(host, &realm, rt, natives, records)?;
-    Ok(Restored { contexts, roots })
+    Ok((contexts, roots))
 }
 
 /// Attaches the Rust data of the objects read by [`read`]: the Rust functions take the code

@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `Runtime::suspender` / `Suspender`, `Error::Suspended`, `Ctx::resume`, `Ctx::resume_with` and `Runtime::is_suspended`: suspend a running execution and continue it later.
 - `rquickjs::snapshot`: `Ctx::write_snapshot` (full, base and delta snapshots), `Runtime::read_snapshot`, `Runtime::drop_snapshot_base`, `SnapshotHost` (natives and `Persist` classes) and the optional `snapshot()`/`restore()` builtins with `Error::Restore`.
+- `AsyncRuntime::read_snapshot` (returning `AsyncRestored`) and `AsyncRuntime::drop_snapshot_base`: restore snapshots into an async runtime (`futures` feature).
 - `Ctx::has_uncatchable_exception`.
 - `ArrayBuffer::is_immutable`.
 - `StringNormalize` and `AToB` (`atob()`/`btoa()`) intrinsics.
@@ -51,6 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Function::call` with more than 4 arguments could panic when the argument count was under-estimated.
 - `TypedArray::len` no longer runs a user-defined `length` getter.
 - Checking whether a value is a class instance no longer clears an exception that was already pending.
+- `Promise::into_future` no longer fails while an execution is suspended: the suspension marker stays pending until `Ctx::resume`, and promise jobs and async Rust functions keep running in the meantime.
 
 ### Security
 
