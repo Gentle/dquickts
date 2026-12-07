@@ -2284,6 +2284,52 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn JS_FreeSnapshotResult(rt: *mut JSRuntime, res: *mut JSSnapshotResult);
 }
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct JSRuntimeHostFields {
+    _unused: [u8; 0],
+}
+unsafe extern "C" {
+    pub fn JS_GetRuntimeHostFieldsSize() -> usize;
+}
+unsafe extern "C" {
+    pub fn JS_SaveRuntimeHostFields(rt: *mut JSRuntime, fields: *mut JSRuntimeHostFields);
+}
+unsafe extern "C" {
+    pub fn JS_LoadRuntimeHostFields(rt: *mut JSRuntime, fields: *const JSRuntimeHostFields);
+}
+unsafe extern "C" {
+    pub fn JS_GetHostWords(
+        rt: *mut JSRuntime,
+        words: *mut *mut ::core::ffi::c_void,
+        max: ::core::ffi::c_int,
+    ) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn JS_SetScrubFreed(rt: *mut JSRuntime, enable: ::core::ffi::c_int);
+}
+unsafe extern "C" {
+    pub fn JS_GetContexts(
+        rt: *mut JSRuntime,
+        ctxs: *mut *mut JSContext,
+        max: ::core::ffi::c_int,
+    ) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn JS_ResetTimeOrigin(ctx: *mut JSContext);
+}
+unsafe extern "C" {
+    pub fn JS_ImageObstacle(rt: *mut JSRuntime) -> *const ::core::ffi::c_char;
+}
+unsafe extern "C" {
+    pub fn JS_AbandonRuntime(rt: *mut JSRuntime);
+}
+unsafe extern "C" {
+    pub fn JS_ForgetHostObjects(rt: *mut JSRuntime);
+}
+unsafe extern "C" {
+    pub fn JS_GetHostFinalCount(rt: *mut JSRuntime) -> i64;
+}
 unsafe extern "C" {
     pub fn JS_GetOpcodeStats(opcodes: *mut u64, calls: *mut u64) -> ::core::ffi::c_int;
 }

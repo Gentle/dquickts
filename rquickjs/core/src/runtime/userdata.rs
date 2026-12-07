@@ -111,6 +111,11 @@ pub(crate) struct UserDataMap {
 }
 
 impl UserDataMap {
+    #[cfg(feature = "image")]
+    pub fn is_empty(&self) -> bool {
+        unsafe { (*self.map.get()).is_empty() }
+    }
+
     pub fn insert<'js, U>(&self, data: U) -> Result<Option<Box<U>>, UserDataError<U>>
     where
         U: JsLifetime<'js>,

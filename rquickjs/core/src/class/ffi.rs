@@ -31,21 +31,18 @@ unsafe fn hook_ctx<'js>(ctx: &Ctx<'js>) -> mem::ManuallyDrop<Ctx<'js>> {
 }
 
 /// FFI finalizer, destroying the object once it is delete by the Gc.
-pub(crate) unsafe extern "C" fn class_finalizer(_rt: *mut qjs::JSRuntime, val: qjs::JSValue) {
+pub(crate) unsafe extern "C" fn class_finalizer(rt: *mut qjs::JSRuntime, val: qjs::JSValue) {
     let class_id = Opaque::class_id();
     if let Some(ptr) = class_cell(val, class_id) {
-        (ptr.as_ref().v_table.finalizer)(ptr);
+        (ptr.as_ref().v_table.finalizer)(rt, ptr);
     }
 }
 
 /// FFI finalizer, destroying the object once it is delete by the Gc.
-pub(crate) unsafe extern "C" fn exotic_class_finalizer(
-    _rt: *mut qjs::JSRuntime,
-    val: qjs::JSValue,
-) {
+pub(crate) unsafe extern "C" fn exotic_class_finalizer(rt: *mut qjs::JSRuntime, val: qjs::JSValue) {
     let class_id = Opaque::exotic_id();
     if let Some(ptr) = class_cell(val, class_id) {
-        (ptr.as_ref().v_table.finalizer)(ptr);
+        (ptr.as_ref().v_table.finalizer)(rt, ptr);
     }
 }
 
@@ -76,10 +73,10 @@ pub(crate) unsafe extern "C" fn exotic_class_trace(
 }
 
 /// FFI finalizer, destroying the object once it is delete by the Gc.
-pub(crate) unsafe extern "C" fn callable_finalizer(_rt: *mut qjs::JSRuntime, val: qjs::JSValue) {
+pub(crate) unsafe extern "C" fn callable_finalizer(rt: *mut qjs::JSRuntime, val: qjs::JSValue) {
     let class_id = Opaque::callable_id();
     if let Some(ptr) = class_cell(val, class_id) {
-        (ptr.as_ref().v_table.finalizer)(ptr)
+        (ptr.as_ref().v_table.finalizer)(rt, ptr)
     }
 }
 
@@ -201,7 +198,7 @@ pub(crate) unsafe extern "C" fn exotic_get_own_property_names(
     (ptr.as_ref().v_table.get_own_property_names)(ptr, ctx, ptab, plen, obj)
 }
 
-pub(crate) type FinalizerFunc = unsafe fn(this: NonNull<ClassCell<()>>);
+pub(crate) type FinalizerFunc = unsafe fn(rt: *mut qjs::JSRuntime, this: NonNull<ClassCell<()>>);
 pub(crate) type TraceFunc =
     for<'a> unsafe fn(this: NonNull<ClassCell<()>>, tracer: Tracer<'a, 'static>);
 pub(crate) type CallFunc = for<'a> unsafe fn(
@@ -278,9 +275,11 @@ pub(crate) struct VTable {
 }
 
 impl VTable {
-    unsafe fn finalizer_impl<'js, C: JsClass<'js>>(this: NonNull<ClassCell<()>>) {
-        let this = this.cast::<ClassCell<JsCell<C>>>();
-        let _ = Box::from_raw(this.as_ptr());
+    unsafe fn finalizer_impl<'js, C: JsClass<'js>>(
+        rt: *mut qjs::JSRuntime,
+        this: NonNull<ClassCell<()>>,
+    ) {
+        free_cell(rt, this.cast::<ClassCell<JsCell<C>>>());
     }
 
     unsafe fn trace_impl<'js, C: JsClass<'js>>(
@@ -557,6 +556,47 @@ impl VTable {
     pub fn is_of_class<'js, C: JsClass<'js>>(&self) -> bool {
         (self.id_fn)() == TypeId::of::<C::Changed<'static>>()
     }
+}
+
+/// Puts `cell` in the heap of the runtime `rt`, through its allocator, so that the Rust data of
+/// a class object lives with the object: a copy of the runtime's memory carries it along, and
+/// releasing that memory releases it. A cell aligned beyond what the allocator promises (that of
+/// `usize`) goes to the Rust heap instead; [`free_cell`] makes the same choice.
+pub(crate) unsafe fn alloc_cell<T>(
+    rt: *mut qjs::JSRuntime,
+    cell: ClassCell<T>,
+) -> crate::Result<NonNull<ClassCell<()>>> {
+    #[cfg(feature = "image")]
+    let instance = !cell.v_table.is_of_class::<RustFunction<'static>>();
+    let ptr = if mem::align_of::<ClassCell<T>>() > mem::align_of::<usize>() {
+        NonNull::new_unchecked(Box::into_raw(Box::new(cell)))
+    } else {
+        let ptr = qjs::js_malloc_rt(rt, mem::size_of::<ClassCell<T>>() as _) as *mut ClassCell<T>;
+        let Some(ptr) = NonNull::new(ptr) else {
+            return Err(crate::Error::Allocation);
+        };
+        ptr.as_ptr().write(cell);
+        ptr
+    };
+    #[cfg(feature = "image")]
+    if instance {
+        Opaque::from_runtime_ptr(rt).count_class_instance(1);
+    }
+    Ok(ptr.cast())
+}
+
+/// Drops and frees a cell made by [`alloc_cell`] in the runtime `rt`.
+pub(crate) unsafe fn free_cell<T>(rt: *mut qjs::JSRuntime, cell: NonNull<ClassCell<T>>) {
+    #[cfg(feature = "image")]
+    if !cell.as_ref().v_table.is_of_class::<RustFunction<'static>>() {
+        Opaque::from_runtime_ptr(rt).count_class_instance(-1);
+    }
+    if mem::align_of::<ClassCell<T>>() > mem::align_of::<usize>() {
+        drop(Box::from_raw(cell.as_ptr()));
+        return;
+    }
+    core::ptr::drop_in_place(cell.as_ptr());
+    qjs::js_free_rt(rt, cell.as_ptr().cast());
 }
 
 #[repr(C)]

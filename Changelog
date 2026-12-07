@@ -14,6 +14,16 @@ unreleased:
   directly instead of entering JS_CallInternal()
 - execution counts (CONFIG_OPCODE_STATS, JS_GetOpcodeStats(),
   JS_GetOpcodeName()): the opcodes executed and the calls made, by kind
+- pointers (shapes, Map keys of objects, snapshots) are hashed by their
+  low 32 bits only, so that a heap at a base 4 GiB away lays out its hash
+  tables alike
+- JS_AbandonRuntime(), JS_ForgetHostObjects(), JS_GetHostFinalCount():
+  tear a runtime down without freeing its memory, which the host
+  releases at once (heap images)
+- heap images (JS_SaveRuntimeHostFields(), JS_LoadRuntimeHostFields(),
+  JS_GetHostWords(), JS_SetScrubFreed(), JS_GetContexts(),
+  JS_ResetTimeOrigin(), JS_ImageObstacle()): what a host needs to copy
+  the memory of a runtime into another region of address space
 - JS_AbandonSuspended(): discards the suspended execution without
   running its catch/finally clauses or disposing its 'using' resources,
   so that a runtime restored from a snapshot holding a suspended call

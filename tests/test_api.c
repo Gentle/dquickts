@@ -1714,6 +1714,204 @@ static void test_unshift_queue_memory(void)
    bytecode patches), which led to crashes and assertion failures or to
    a successful compilation with a pending exception (upstream
    bellard/quickjs issues 528, 530 and 532) */
+/* what a host needs to copy a runtime as a heap image */
+static void test_image_api(void)
+{
+    JSRuntime *rt, *rt2;
+    JSContext *ctx, *ctx2, *ctxs[4], *job_ctx;
+    JSRuntimeHostFields *fields;
+    void *words[256];
+    JSValue v;
+    int n, marker;
+    double now;
+
+    rt = JS_NewRuntime();
+    ctx = JS_NewContext(rt);
+    ctx2 = JS_NewContext(rt);
+
+    /* the contexts in creation order */
+    CHECK(JS_GetContexts(rt, NULL, 0) == 2);
+    CHECK(JS_GetContexts(rt, ctxs, 4) == 2);
+    CHECK(ctxs[0] == ctx && ctxs[1] == ctx2);
+
+    /* the host words: counted without storing, then stored */
+    n = JS_GetHostWords(rt, NULL, 0);
+    CHECK(n > 0 && n <= countof(words));
+    CHECK(JS_GetHostWords(rt, words, countof(words)) == n);
+
+    /* nothing keeps a fresh runtime from being an image, a pending job does */
+    CHECK(JS_ImageObstacle(rt) == NULL);
+    v = eval_str(ctx, "Promise.resolve().then(() => {})");
+    CHECK(!JS_IsException(v));
+    JS_FreeValue(ctx, v);
+    CHECK(JS_ImageObstacle(rt) != NULL);
+    CHECK(JS_ExecutePendingJob(rt, &job_ctx) == 1);
+    CHECK(JS_ImageObstacle(rt) == NULL);
+
+    /* the host fields go from one runtime to another */
+    JS_SetRuntimeOpaque(rt, &marker);
+    fields = malloc(JS_GetRuntimeHostFieldsSize());
+    CHECK(fields != NULL);
+    JS_SaveRuntimeHostFields(rt, fields);
+    rt2 = JS_NewRuntime();
+    CHECK(JS_GetRuntimeOpaque(rt2) == NULL);
+    JS_LoadRuntimeHostFields(rt2, fields);
+    CHECK(JS_GetRuntimeOpaque(rt2) == &marker);
+    free(fields);
+    JS_FreeRuntime(rt2);
+
+    /* a new time origin */
+    JS_ResetTimeOrigin(ctx);
+    v = eval_str(ctx, "performance.now()");
+    CHECK(JS_ToFloat64(ctx, &now, v) == 0);
+    JS_FreeValue(ctx, v);
+    CHECK(now >= 0 && now < 1000);
+
+    /* freed blocks are zeroed from now on: the engine still works */
+    JS_SetScrubFreed(rt, 1);
+    CHECK(eval_bool(ctx, "let a = []; for (let i = 0; i < 1000; i++) a.push({ i }); a = null; true"));
+    JS_SetScrubFreed(rt, 0);
+
+    JS_FreeContext(ctx2);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+/* an arena the runtime of test_abandon_runtime() lives in: freed at once,
+   as a host frees the region of an abandoned runtime */
+typedef struct {
+    uint8_t *base;
+    size_t used, size;
+} TestArena;
+
+static void *arena_malloc(JSMallocState *s, size_t size)
+{
+    TestArena *a = s->opaque;
+    size_t *p;
+    size = (size + 15) & ~(size_t)15;
+    if (a->used + size + 16 > a->size)
+        return NULL;
+    p = (size_t *)(a->base + a->used);
+    *p = size;
+    a->used += size + 16;
+    return (uint8_t *)p + 16;
+}
+
+static void *arena_calloc(JSMallocState *s, size_t count, size_t size)
+{
+    void *p = arena_malloc(s, count * size);
+    if (p)
+        memset(p, 0, count * size);
+    return p;
+}
+
+static void arena_free(JSMallocState *s, void *ptr)
+{
+}
+
+static size_t arena_usable_size(const void *ptr)
+{
+    return ptr ? *(const size_t *)((const uint8_t *)ptr - 16) : 0;
+}
+
+static void *arena_realloc(JSMallocState *s, void *ptr, size_t size)
+{
+    void *p;
+    size_t old;
+    if (!ptr)
+        return arena_malloc(s, size);
+    old = arena_usable_size(ptr);
+    if (size <= old)
+        return ptr;
+    p = arena_malloc(s, size);
+    if (p)
+        memcpy(p, ptr, old);
+    return p;
+}
+
+static int abandon_finalized;
+
+static void abandon_class_finalizer(JSRuntime *rt, JSValueConst val)
+{
+    abandon_finalized++;
+}
+
+static void abandon_closure_finalizer(void *opaque)
+{
+    abandon_finalized++;
+}
+
+static void abandon_buffer_free(JSRuntime *rt, void *opaque, void *ptr)
+{
+    abandon_finalized++;
+    free(ptr);
+}
+
+static JSValue abandon_closure(JSContext *ctx, JSValueConst this_val,
+                               int argc, JSValueConst *argv, int magic,
+                               void *opaque)
+{
+    return JS_UNDEFINED;
+}
+
+/* JS_AbandonRuntime() frees what the runtime's objects hold outside of its
+   memory, and nothing else */
+static void test_abandon_runtime(void)
+{
+    static const JSMallocFunctions mf = {
+        arena_calloc, arena_malloc, arena_free, arena_realloc,
+        arena_usable_size,
+    };
+    static JSClassID class_id;
+    JSClassDef def = { "Abandoned", .finalizer = abandon_class_finalizer };
+    TestArena arena;
+    JSRuntime *rt;
+    JSContext *ctx;
+    JSValue global, v;
+
+    arena.size = 16 << 20;
+    arena.used = 0;
+    arena.base = malloc(arena.size);
+    CHECK(arena.base != NULL);
+    rt = JS_NewRuntime2(&mf, &arena);
+    CHECK(rt != NULL);
+    ctx = JS_NewContext(rt);
+    JS_NewClassID(&class_id);
+    CHECK(JS_NewClass(rt, class_id, &def) == 0);
+    CHECK(JS_GetHostFinalCount(rt) == 0);
+
+    /* a capture's objects hold nothing outside of the runtime's memory:
+       they are forgotten, and not finalized by an abandon */
+    global = JS_GetGlobalObject(ctx);
+    JS_SetPropertyStr(ctx, global, "x", JS_NewObjectClass(ctx, class_id));
+    CHECK(JS_GetHostFinalCount(rt) == 1);
+    JS_ForgetHostObjects(rt);
+    CHECK(JS_GetHostFinalCount(rt) == 0);
+
+    /* objects made since which hold something outside of it */
+    JS_SetPropertyStr(ctx, global, "a", JS_NewObjectClass(ctx, class_id));
+    JS_SetPropertyStr(ctx, global, "b",
+                      JS_NewCClosure(ctx, abandon_closure, "b",
+                                     abandon_closure_finalizer, 0, 0, NULL));
+    JS_SetPropertyStr(ctx, global, "c",
+                      JS_NewArrayBuffer(ctx, malloc(8), 8, abandon_buffer_free,
+                                        NULL, 0));
+    /* and many which hold nothing */
+    v = eval_str(ctx, "globalThis.d = []; for (let i = 0; i < 1000; i++) d.push({ i }); 0");
+    JS_FreeValue(ctx, v);
+    JS_FreeValue(ctx, global);
+    CHECK(JS_GetHostFinalCount(rt) == 3);
+
+    abandon_finalized = 0;
+    JS_AbandonRuntime(rt);
+    CHECK(abandon_finalized == 3);
+    /* every later free is a no-op */
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    CHECK(abandon_finalized == 3);
+    free(arena.base);
+}
+
 /* without CONFIG_OPCODE_STATS nothing is counted */
 static void test_opcode_stats(void)
 {
@@ -3412,6 +3610,8 @@ int main(void)
     test_json_parse_oom();
     test_unshift_queue_memory();
     test_parser_oom();
+    test_image_api();
+    test_abandon_runtime();
     test_opcode_stats();
     test_out_of_memory_error();
     test_detect_module();

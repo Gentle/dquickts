@@ -309,6 +309,8 @@ typedef struct {
     /* callbacks to the host malloc */
     JSMallocFunctions mf;
     JSMallocState malloc_state;
+    /* zero small blocks when they are freed (see JS_SetScrubFreed()) */
+    BOOL scrub_freed;
 } JSMallocContext;
 
 /* end JS Malloc */
@@ -444,6 +446,12 @@ struct JSRuntime {
     void *user_opaque;
     /* run in LIFO order at the end of JS_FreeRuntime() */
     struct JSRuntimeFinalizerState *finalizers;
+    /* set by JS_AbandonRuntime(): nothing is freed any more */
+    BOOL abandoned;
+    /* live objects whose finalization frees host resources: instances of
+       host classes, C closures with an opaque finalizer and ArrayBuffers
+       with host memory (see JS_AbandonRuntime()) */
+    int64_t host_final_count;
 };
 
 typedef struct JSRuntimeFinalizerState {
@@ -902,6 +910,8 @@ typedef struct JSArrayBuffer {
     struct list_head array_list;
     void *opaque;
     JSFreeArrayBufferDataFunc *free_func;
+    /* counted in rt->host_final_count */
+    uint8_t host_counted;
 } JSArrayBuffer;
 
 /* Header in front of the data of a growable SharedArrayBuffer. The
@@ -1213,6 +1223,9 @@ struct JSObject {
     uint8_t has_immutable_prototype : 1; /* cannot modify the prototype */
     uint8_t tmp_mark : 1; /* used in JS_WriteObjectRec() */
     uint8_t is_HTMLDDA : 1; /* specific annex B IsHtmlDDA behavior */
+    /* counted in rt->host_final_count: an instance of a host class or a C
+       closure with an opaque finalizer (ArrayBuffers count themselves) */
+    uint8_t host_counted : 1;
     uint16_t class_id; /* see JS_CLASS_x */
     /* count the number of weak references to this object. The object
        structure is freed only if header.ref_count = 0 and
@@ -1462,6 +1475,7 @@ static void js_for_in_iterator_mark(JSRuntime *rt, JSValueConst val,
                                 JS_MarkFunc *mark_func);
 static void js_regexp_finalizer(JSRuntime *rt, JSValue val);
 static void js_array_buffer_finalizer(JSRuntime *rt, JSValue val);
+static void array_buffer_count_host(JSRuntime *rt, JSArrayBuffer *abuf);
 static void js_typed_array_finalizer(JSRuntime *rt, JSValue val);
 static void js_typed_array_mark(JSRuntime *rt, JSValueConst val,
                                 JS_MarkFunc *mark_func);
@@ -1934,6 +1948,8 @@ static void __js_free(JSMallocContext *s, void *ptr)
         unsigned int block_size_idx = b->block_size_idx;
         unsigned int block_size = js_malloc_block_sizes[block_size_idx];
         JSMallocArena *ar = (JSMallocArena *)((uint8_t *)b - block_size * block_idx - sizeof(JSMallocArena));
+        if (unlikely(s->scrub_freed))
+            memset(b->user_data, 0, block_size - offsetof(JSMallocBlockHeader, user_data));
         b->u.free_next = ar->first_free_block;
         ar->first_free_block = block_idx;
 #ifdef JS_MALLOC_USE_ITER
@@ -2913,6 +2929,10 @@ void JS_FreeRuntime(JSRuntime *rt)
     BOOL leak = FALSE;
 #endif
 
+    /* its memory goes with the region it was allocated from */
+    if (rt->abandoned)
+        return;
+
     JS_FreeValueRT(rt, rt->current_exception);
 
     JS_DropSnapshotBase(rt);
@@ -3314,6 +3334,9 @@ void __JS_FreeContext(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
     int i;
+
+    if (rt->abandoned)
+        return;
 
     assert(js_rc(ctx)->ref_count == 0);
 
@@ -4542,13 +4565,13 @@ static int JS_AtomIsNumericIndex(JSContext *ctx, JSAtom atom)
 
 void JS_FreeAtom(JSContext *ctx, JSAtom v)
 {
-    if (!__JS_AtomIsConst(v))
+    if (!__JS_AtomIsConst(v) && !ctx->rt->abandoned)
         __JS_FreeAtom(ctx->rt, v);
 }
 
 void JS_FreeAtomRT(JSRuntime *rt, JSAtom v)
 {
-    if (!__JS_AtomIsConst(v))
+    if (!__JS_AtomIsConst(v) && !rt->abandoned)
         __JS_FreeAtom(rt, v);
 }
 
@@ -6449,9 +6472,8 @@ static uint32_t get_shape_hash(uint32_t h, int hash_bits)
 static uint32_t shape_initial_hash(JSObject *proto)
 {
     uint32_t h;
-    h = shape_hash(1, (uintptr_t)proto);
-    if (sizeof(proto) > 4)
-        h = shape_hash(h, (uint64_t)(uintptr_t)proto >> 32);
+    /* only the low 32 bits: a heap copied to a base 4 GiB away hashes alike */
+    h = shape_hash(1, (uint32_t)(uintptr_t)proto);
     return h;
 }
 
@@ -7020,6 +7042,7 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
     p->has_immutable_prototype = 0;
     p->tmp_mark = 0;
     p->is_HTMLDDA = 0;
+    p->host_counted = 0;
     p->weakref_count = 0;
     p->u.opaque = NULL;
     p->shape = sh;
@@ -7038,6 +7061,10 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
         return JS_EXCEPTION;
     }
 
+    if (class_id >= JS_CLASS_INIT_COUNT) {
+        p->host_counted = 1;
+        ctx->rt->host_final_count++;
+    }
     switch(class_id) {
     case JS_CLASS_OBJECT:
         break;
@@ -7575,6 +7602,10 @@ JSValue JS_NewCClosure(JSContext *ctx, JSCClosure *func, const char *name,
     s->magic = magic;
     s->opaque = opaque;
     s->opaque_finalize = opaque_finalize;
+    if (opaque_finalize) {
+        JS_VALUE_GET_OBJ(func_obj)->host_counted = 1;
+        ctx->rt->host_final_count++;
+    }
     JS_SetOpaque(func_obj, s);
     name_atom = JS_ATOM_empty_string;
     if (name && *name) {
@@ -7910,6 +7941,8 @@ static void free_object(JSRuntime *rt, JSObject *p)
     p->shape = NULL;
     p->prop = NULL;
 
+    if (p->host_counted)
+        rt->host_final_count--;
     finalizer = rt->class_array[p->class_id].finalizer;
     if (finalizer)
         (*finalizer)(rt, JS_MKPTR(JS_TAG_OBJECT, p));
@@ -7980,6 +8013,9 @@ static void free_zero_refcount(JSRuntime *rt)
 void __JS_FreeValueRT(JSRuntime *rt, JSValue v)
 {
     uint32_t tag = JS_VALUE_GET_TAG(v);
+
+    if (unlikely(rt->abandoned))
+        return;
 
 #ifdef ENABLE_DUMPS // JS_DUMP_FREE
     if (check_dump_flag(rt, JS_DUMP_FREE)) {
@@ -8397,6 +8433,8 @@ static void JS_RunGCInternal(JSRuntime *rt, BOOL remove_weak_objects)
 
 void JS_RunGC(JSRuntime *rt)
 {
+    if (rt->abandoned)
+        return;
     JS_RunGCInternal(rt, TRUE);
 }
 
@@ -61506,6 +61544,241 @@ void JS_SetRandomSeed(JSContext *ctx, uint64_t seed)
     ctx->random_state = seed ? seed : 1;
 }
 
+struct JSRuntimeHostFields {
+    void *malloc_opaque;
+    const char *rt_info;
+    JSInterruptHandler *interrupt_handler;
+    void *interrupt_opaque;
+    JSHostPromiseRejectionTracker *host_promise_rejection_tracker;
+    void *host_promise_rejection_tracker_opaque;
+    JSPromiseHook *promise_hook;
+    void *promise_hook_opaque;
+    BOOL module_normalize_has_attr;
+    JSModuleNormalizeFunc *module_normalize_func;
+    BOOL module_loader_has_attr;
+    JSModuleLoaderFunc *module_loader_func;
+    JSModuleCheckSupportedImportAttributes *module_check_attrs;
+    void *module_loader_opaque;
+    BOOL can_block;
+    JSSharedArrayBufferFunctions sab_funcs;
+    const JSStructuredCloneHost *sc_host;
+    void *sc_host_opaque;
+    void *user_opaque;
+    /* of the thread which runs the runtime */
+    uintptr_t stack_top;
+};
+
+size_t JS_GetRuntimeHostFieldsSize(void)
+{
+    return sizeof(JSRuntimeHostFields);
+}
+
+void JS_SaveRuntimeHostFields(JSRuntime *rt, JSRuntimeHostFields *f)
+{
+    f->malloc_opaque = rt->malloc_ctx.malloc_state.opaque;
+    f->rt_info = rt->rt_info;
+    f->interrupt_handler = rt->interrupt_handler;
+    f->interrupt_opaque = rt->interrupt_opaque;
+    f->host_promise_rejection_tracker = rt->host_promise_rejection_tracker;
+    f->host_promise_rejection_tracker_opaque = rt->host_promise_rejection_tracker_opaque;
+    f->promise_hook = rt->promise_hook;
+    f->promise_hook_opaque = rt->promise_hook_opaque;
+    f->module_normalize_has_attr = rt->module_normalize_has_attr;
+    f->module_normalize_func = rt->normalize_u.module_normalize_func;
+    f->module_loader_has_attr = rt->module_loader_has_attr;
+    f->module_loader_func = rt->u.module_loader_func;
+    f->module_check_attrs = rt->module_check_attrs;
+    f->module_loader_opaque = rt->module_loader_opaque;
+    f->can_block = rt->can_block;
+    f->sab_funcs = rt->sab_funcs;
+    f->sc_host = rt->sc_host;
+    f->sc_host_opaque = rt->sc_host_opaque;
+    f->user_opaque = rt->user_opaque;
+    f->stack_top = rt->stack_top;
+}
+
+void JS_LoadRuntimeHostFields(JSRuntime *rt, const JSRuntimeHostFields *f)
+{
+    rt->malloc_ctx.malloc_state.opaque = f->malloc_opaque;
+    rt->rt_info = f->rt_info;
+    rt->interrupt_handler = f->interrupt_handler;
+    rt->interrupt_opaque = f->interrupt_opaque;
+    rt->host_promise_rejection_tracker = f->host_promise_rejection_tracker;
+    rt->host_promise_rejection_tracker_opaque = f->host_promise_rejection_tracker_opaque;
+    rt->promise_hook = f->promise_hook;
+    rt->promise_hook_opaque = f->promise_hook_opaque;
+    rt->module_normalize_has_attr = f->module_normalize_has_attr;
+    rt->normalize_u.module_normalize_func = f->module_normalize_func;
+    rt->module_loader_has_attr = f->module_loader_has_attr;
+    rt->u.module_loader_func = f->module_loader_func;
+    rt->module_check_attrs = f->module_check_attrs;
+    rt->module_loader_opaque = f->module_loader_opaque;
+    rt->can_block = f->can_block;
+    rt->sab_funcs = f->sab_funcs;
+    rt->sc_host = f->sc_host;
+    rt->sc_host_opaque = f->sc_host_opaque;
+    rt->user_opaque = f->user_opaque;
+    rt->stack_top = f->stack_top;
+    update_stack_limit(rt);
+}
+
+int JS_GetHostWords(JSRuntime *rt, void **words, int max)
+{
+    int n = 0;
+    struct list_head *el;
+#define HOST_WORD(p) do { if (n < max) words[n] = (void *)(p); n++; } while (0)
+    HOST_WORD(&rt->malloc_ctx.malloc_state.opaque);
+    HOST_WORD(&rt->rt_info);
+    HOST_WORD(&rt->interrupt_handler);
+    HOST_WORD(&rt->interrupt_opaque);
+    HOST_WORD(&rt->host_promise_rejection_tracker);
+    HOST_WORD(&rt->host_promise_rejection_tracker_opaque);
+    HOST_WORD(&rt->promise_hook);
+    HOST_WORD(&rt->promise_hook_opaque);
+    HOST_WORD(&rt->normalize_u.module_normalize_func);
+    HOST_WORD(&rt->u.module_loader_func);
+    HOST_WORD(&rt->module_check_attrs);
+    HOST_WORD(&rt->module_loader_opaque);
+    HOST_WORD(&rt->sab_funcs.sab_alloc);
+    HOST_WORD(&rt->sab_funcs.sab_free);
+    HOST_WORD(&rt->sab_funcs.sab_dup);
+    HOST_WORD(&rt->sab_funcs.sab_opaque);
+    HOST_WORD(&rt->sc_host);
+    HOST_WORD(&rt->sc_host_opaque);
+    HOST_WORD(&rt->user_opaque);
+    HOST_WORD(&rt->stack_top);
+    HOST_WORD(&rt->stack_limit);
+    list_for_each(el, &rt->context_list) {
+        JSContext *ctx = list_entry(el, JSContext, link);
+        HOST_WORD(&ctx->user_opaque);
+        HOST_WORD(&ctx->time_origin);
+        HOST_WORD(&ctx->time_origin_ns);
+        /* seeded at random in a new context: the host gives each copy a
+           seed of its own anyway */
+        HOST_WORD(&ctx->random_state);
+    }
+#undef HOST_WORD
+    return n;
+}
+
+void JS_SetScrubFreed(JSRuntime *rt, BOOL enable)
+{
+    rt->malloc_ctx.scrub_freed = enable;
+}
+
+int JS_GetContexts(JSRuntime *rt, JSContext **ctxs, int max)
+{
+    int n = 0;
+    struct list_head *el;
+    list_for_each(el, &rt->context_list) {
+        if (n < max)
+            ctxs[n] = list_entry(el, JSContext, link);
+        n++;
+    }
+    return n;
+}
+
+static void js_performance_init(JSContext *ctx);
+
+void JS_ResetTimeOrigin(JSContext *ctx)
+{
+    js_performance_init(ctx);
+}
+
+/* Frees what an object holds outside of the heap, if anything; returns
+   whether it was one of the objects counted in rt->host_final_count. */
+static BOOL abandon_object(JSRuntime *rt, JSObject *p)
+{
+    if (!p->host_counted) {
+        /* not counted: an ArrayBuffer, or one of a heap image's own */
+    } else if (p->class_id >= JS_CLASS_INIT_COUNT) {
+        JSClassFinalizer *finalizer = rt->class_array[p->class_id].finalizer;
+        if (finalizer)
+            finalizer(rt, JS_MKPTR(JS_TAG_OBJECT, p));
+        return TRUE;
+    } else if (p->class_id == JS_CLASS_C_CLOSURE) {
+        JSCClosureRecord *s = p->u.c_closure_record;
+        if (s)
+            s->opaque_finalize(s->opaque);
+        return TRUE;
+    }
+    if (p->class_id == JS_CLASS_ARRAY_BUFFER ||
+               p->class_id == JS_CLASS_SHARED_ARRAY_BUFFER) {
+        JSArrayBuffer *abuf = p->u.array_buffer;
+        if (abuf && abuf->host_counted) {
+            if (abuf->shared)
+                rt->sab_funcs.sab_free(rt->sab_funcs.sab_opaque,
+                                       array_buffer_get_alloc_ptr(abuf));
+            else
+                abuf->free_func(rt, abuf->opaque,
+                                array_buffer_get_alloc_ptr(abuf));
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+void JS_AbandonRuntime(JSRuntime *rt)
+{
+    struct list_head *el;
+    JSRuntimeFinalizerState *fs;
+    int64_t left = rt->host_final_count;
+
+    rt->abandoned = TRUE;
+    /* New objects are added at the end of the list, and a heap copied
+       from an image holds none of these objects to begin with: walking
+       backwards finds them first, and the walk stops at the last one. */
+    for (el = rt->gc_obj_list.prev; left > 0 && el != &rt->gc_obj_list;
+         el = el->prev) {
+        JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
+        if (js_rc(gp)->gc_obj_type == JS_GC_OBJ_TYPE_JS_OBJECT &&
+            abandon_object(rt, (JSObject *)gp))
+            left--;
+    }
+    for (fs = rt->finalizers; fs; fs = fs->next)
+        fs->finalizer(rt, fs->arg);
+}
+
+/* Uncounts every object of a runtime captured as a heap image. A capture
+   only succeeds when they hold nothing outside of the heap (a Rust
+   function that captures nothing, say), so JS_AbandonRuntime() can skip
+   them: in a copy, it looks only for the objects created since. */
+void JS_ForgetHostObjects(JSRuntime *rt)
+{
+    struct list_head *el;
+    list_for_each(el, &rt->gc_obj_list) {
+        JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
+        JSObject *p;
+        if (js_rc(gp)->gc_obj_type != JS_GC_OBJ_TYPE_JS_OBJECT)
+            continue;
+        p = (JSObject *)gp;
+        p->host_counted = 0;
+        if ((p->class_id == JS_CLASS_ARRAY_BUFFER ||
+             p->class_id == JS_CLASS_SHARED_ARRAY_BUFFER) && p->u.array_buffer)
+            p->u.array_buffer->host_counted = FALSE;
+    }
+    rt->host_final_count = 0;
+}
+
+/* For tests: the number of live objects JS_AbandonRuntime() looks for. */
+int64_t JS_GetHostFinalCount(JSRuntime *rt)
+{
+    return rt->host_final_count;
+}
+
+const char *JS_ImageObstacle(JSRuntime *rt)
+{
+    if (rt->snapshot_base)
+        return "the runtime has a snapshot base";
+    if (rt->finalizers)
+        return "the runtime has runtime finalizers";
+    if (!list_empty(&rt->job_list))
+        return "the runtime has pending jobs";
+    if (rt->current_stack_frame || rt->suspending_call)
+        return "the runtime is running or suspended";
+    return NULL;
+}
+
 static JSValue js_math_random(JSContext *ctx, JSValueConst this_val,
                               int argc, JSValueConst *argv)
 {
@@ -66235,11 +66508,8 @@ static uint32_t map_hash64(uint64_t a, int hash_bits)
 
 static uint32_t map_hash_pointer(uintptr_t a, int hash_bits)
 {
-#ifdef JS_PTR64
-    return map_hash64(a, hash_bits);
-#else
-    return map_hash32(a, hash_bits);
-#endif
+    /* only the low 32 bits: a heap copied to a base 4 GiB away hashes alike */
+    return map_hash32((uint32_t)a, hash_bits);
 }
 
 /* XXX: better hash ? */
@@ -72558,6 +72828,8 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
     abuf->immutable = FALSE;
     abuf->opaque = opaque;
     abuf->free_func = free_func;
+    abuf->host_counted = FALSE;
+    array_buffer_count_host(rt, abuf);
     if (alloc_flag && buf)
         memcpy(abuf->data, buf, len);
     JS_SetOpaque(obj, abuf);
@@ -72571,6 +72843,24 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
 static void js_array_buffer_free(JSRuntime *rt, void *opaque, void *ptr)
 {
     js_free_rt(rt, ptr);
+}
+
+/* Whether freeing 'abuf' frees host memory. */
+static BOOL array_buffer_frees_host(JSRuntime *rt, JSArrayBuffer *abuf)
+{
+    if (abuf->shared)
+        return rt->sab_funcs.sab_free != NULL;
+    return abuf->free_func && abuf->free_func != js_array_buffer_free;
+}
+
+/* Keeps rt->host_final_count in step with 'abuf'. */
+static void array_buffer_count_host(JSRuntime *rt, JSArrayBuffer *abuf)
+{
+    BOOL host = array_buffer_frees_host(rt, abuf);
+    if (host != abuf->host_counted) {
+        rt->host_final_count += host ? 1 : -1;
+        abuf->host_counted = host;
+    }
 }
 
 static JSValue js_array_buffer_constructor2(JSContext *ctx,
@@ -72687,6 +72977,8 @@ static void js_array_buffer_finalizer(JSRuntime *rt, JSValue val)
                 p1->u.array.u.ptr = NULL;
             }
         }
+        if (abuf->host_counted)
+            rt->host_final_count--;
         if (abuf->shared && rt->sab_funcs.sab_free) {
             rt->sab_funcs.sab_free(rt->sab_funcs.sab_opaque,
                                    array_buffer_get_alloc_ptr(abuf));
@@ -72846,6 +73138,7 @@ void JS_DetachArrayBuffer(JSContext *ctx, JSValueConst obj)
            again */
         abuf->free_func = NULL;
         abuf->opaque = NULL;
+        array_buffer_count_host(ctx->rt, abuf);
     }
     abuf->data = NULL;
     abuf->byte_length = 0;
@@ -78934,6 +79227,7 @@ static int js_sc_steal_array_buffer(JSContext *ctx, JSSCBuffer *b,
         abuf->detached = TRUE;
         abuf->free_func = NULL;
         abuf->opaque = NULL;
+        array_buffer_count_host(ctx->rt, abuf);
         js_array_buffer_update_typed_arrays(abuf);
     }
     return 0;

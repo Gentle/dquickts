@@ -517,6 +517,7 @@ static int snap_data_read_array_buffer(SnapReader *r, JSObject *p)
     abuf->shared = shared;
     abuf->immutable = (flags & SNAP_ABUF_IMMUTABLE) != 0;
     abuf->data = NULL;
+    abuf->host_counted = FALSE;
     init_list_head(&abuf->array_list);
     abuf->opaque = NULL;
     abuf->free_func = js_array_buffer_free;

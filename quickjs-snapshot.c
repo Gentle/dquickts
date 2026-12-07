@@ -174,7 +174,7 @@ typedef struct {
 
 static inline uint32_t snap_ptr_hash(const void *p)
 {
-    uint64_t h = (uintptr_t)p;
+    uint64_t h = (uint32_t)(uintptr_t)p;
     h ^= h >> 33;
     h *= 0xff51afd7ed558ccdULL;
     h ^= h >> 33;

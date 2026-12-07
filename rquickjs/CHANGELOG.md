@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `opcode-stats` feature and `rquickjs::opcode_stats::read`: how often each opcode ran and how many calls of which kind there were, for every runtime of the process.
+- `image::abandon`, `image::abandon_now`, `image::region_used`, `image::host_objects` and `Region::on_release`: tear a runtime in a region down without freeing it object by object, and hand the region back to a pool.
+- `image` feature (unix, 64-bit) and `rquickjs::image`: `Region`, a range of address space with an allocator whose state lives in it, and `HeapImage`, a runtime in a region captured as bytes and instantiated in another region by copying them and moving its pointers along, far cheaper than restoring a snapshot.
 - `Runtime::suspender` / `Suspender`, `Error::Suspended`, `Ctx::resume`, `Ctx::resume_with` and `Runtime::is_suspended`: suspend a running execution and continue it later.
 - `rquickjs::snapshot`: `Ctx::write_snapshot` (full, base and delta snapshots), `Runtime::read_snapshot`, `Runtime::drop_snapshot_base`, `SnapshotHost` (natives and `Persist` classes) and the optional `snapshot()`/`restore()` builtins with `Error::Restore`.
 - `AsyncRuntime::read_snapshot` (returning `AsyncRestored`) and `AsyncRuntime::drop_snapshot_base`: restore snapshots into an async runtime (`futures` feature).
@@ -31,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The data of class objects, function objects included, is allocated through the runtime's allocator instead of the Rust heap (unless it needs an alignment above a pointer's), and a `Function::new` closure which captures nothing allocates nothing.
 - Updated repository references and internal documentation links for the dquickts engine
 - Faster bindings, using new engine APIs (inline context reference counting, `JS_GetFastArray`, `JS_GetStringData`, `JS_GetTypedArrayData`, `JS_GetPropertyStrLen`/`JS_SetPropertyStrLen`, `JS_NewObjectFrom` with cached shapes, lazy error stacks): calling a Rust function from JS went from 46 to 12 ns, a class method from 46 to 10 ns, `Function::call` from 34 to 13 ns, `Object::get` with a `&str` key from 12 to 3.4 ns, `Vec<i32>` (100) to JS from 1000 to 200 ns and back from 1100 to 230 ns, a 1 KB Latin-1 or UTF-16 string to Rust from about 1 µs to 60–120 ns, and throwing an error from Rust from 277 to 44 ns (macOS arm64).
 - rquickjs sets the opaque of the contexts it creates (`JS_SetContextOpaque`); embedders must not replace it.

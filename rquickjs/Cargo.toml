@@ -78,6 +78,9 @@ parallel = ["rquickjs-core/parallel"]
 # Enable user-defined module loader support
 loader = ["rquickjs-core/loader"]
 
+# Heap images: runtimes in regions of their own, copied as memory (unix only)
+image = ["rquickjs-core/image", "futures"]
+
 # Enable native module loading support
 dyn-load = ["rquickjs-core/dyn-load"]
 

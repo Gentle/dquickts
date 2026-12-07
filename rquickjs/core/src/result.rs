@@ -103,6 +103,8 @@ pub enum Error {
     /// A snapshot could not be written or read (see [`Ctx::write_snapshot`] and
     /// [`Runtime::read_snapshot`](crate::Runtime::read_snapshot)).
     Snapshot(StdString),
+    /// A heap image could not be captured or copied (see `image::HeapImage`).
+    Image(StdString),
     /// The JavaScript code called `restore()` (see
     /// [`SnapshotHost::builtins`](crate::snapshot::SnapshotHost::builtins)): the execution must
     /// continue from the saved state, with [`Restore::apply`](crate::snapshot::Restore::apply).
@@ -441,6 +443,10 @@ impl Display for Error {
             Error::Suspended => "The JavaScript execution was suspended".fmt(f)?,
             Error::Snapshot(message) => {
                 "Snapshot error: ".fmt(f)?;
+                message.fmt(f)?;
+            }
+            Error::Image(message) => {
+                "Heap image error: ".fmt(f)?;
                 message.fmt(f)?;
             }
             Error::Restore(_) => "The JavaScript code asked to restore a saved state".fmt(f)?,
