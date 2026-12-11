@@ -242,6 +242,22 @@ static void snap_map_insert(SnapMapEntry *tab, uint32_t mask,
     tab[i].val = val;
 }
 
+/* make room for 'n' keys in an empty map, so that adding them reallocates
+   nothing (and leaves no freed tables behind) */
+static int snap_map_reserve(JSRuntime *rt, SnapMap *m, uint32_t n)
+{
+    uint32_t size = 256;
+    if (m->tab)
+        return 0;
+    while (size < (uint64_t)n * 2 + 2)
+        size *= 2;
+    m->tab = js_mallocz_rt(rt, sizeof(m->tab[0]) * size);
+    if (!m->tab)
+        return -1;
+    m->mask = size - 1;
+    return 0;
+}
+
 /* 'key' must not be present */
 static int snap_map_add(JSRuntime *rt, SnapMap *m, const void *key, uint32_t val)
 {
@@ -3572,7 +3588,9 @@ static int snap_attach_read_base(SnapReader *r)
     base->bodies = js_malloc_rt(rt, max_int(off, 1));
     base->atoms = js_malloc_rt(rt, sizeof(base->atoms[0]) * max_int(r->base_atom_count, 1));
     base->strs = js_malloc_rt(rt, sizeof(base->strs[0]) * max_int(r->base_str_count, 1));
-    if (!base->cells || !base->body_offsets || !base->bodies || !base->atoms || !base->strs)
+    if (!base->cells || !base->body_offsets || !base->bodies || !base->atoms || !base->strs ||
+        snap_map_reserve(rt, &base->cell_map, n) ||
+        snap_map_reserve(rt, &base->str_map, r->base_str_count))
         goto fail;
     off = 0;
     for(i = 0; i < n; i++) {
