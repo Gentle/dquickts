@@ -160,6 +160,45 @@ static int snap_resize(JSRuntime *rt, void **parray, size_t elem_size,
     return 0;
 }
 
+/* The reader's tables (cells, strings, atoms, fixups, ...) live only while a
+   snapshot is read: they come from the system allocator, not the runtime's,
+   so that a runtime's memory holds what it restored and none of the holes
+   that growing and freeing them would leave (its memory may be copied, as a
+   heap image). They are not counted against the runtime's memory limit.
+   (The parentheses call the C library past quickjs.c's guard macros.) */
+static void *snap_scratch_realloc(void *ptr, size_t size)
+{
+    return (realloc)(ptr, size);
+}
+
+static void *snap_scratch_mallocz(size_t size)
+{
+    return (calloc)(1, size);
+}
+
+static void snap_scratch_free(void *ptr)
+{
+    (free)(ptr);
+}
+
+static int snap_scratch_resize(void **parray, size_t elem_size,
+                               int *psize, int req_size)
+{
+    int new_size;
+    void *new_array;
+
+    if (req_size <= *psize)
+        return 0;
+    new_size = max_int(req_size, *psize * 3 / 2);
+    new_size = max_int(new_size, 16);
+    new_array = snap_scratch_realloc(*parray, (size_t)new_size * elem_size);
+    if (!new_array)
+        return -1;
+    *parray = new_array;
+    *psize = new_size;
+    return 0;
+}
+
 /* pointer -> index map (open addressing, NULL keys are not allowed) */
 typedef struct {
     const void *key;
@@ -1920,7 +1959,7 @@ static int __attribute__((format(printf, 2, 3))) snap_error(SnapReader *r, const
 
 static int snap_add_fixup(SnapReader *r, SnapFixupFunc *func, void *opaque)
 {
-    if (snap_resize(r->rt, (void **)&r->fixups, sizeof(r->fixups[0]),
+    if (snap_scratch_resize((void **)&r->fixups, sizeof(r->fixups[0]),
                     &r->fixup_size, r->fixup_count + 1)) {
         func(r, opaque, TRUE);
         JS_ThrowOutOfMemory(r->ctx);
@@ -2720,7 +2759,7 @@ static int snap_read_payload(SnapReader *r, JSObject *p, int flags)
                 break;
             if (!r->host || !r->host->load_opaque)
                 return snap_error(r, "host class data without load_opaque hook");
-            if (snap_resize(r->rt, (void **)&r->opaques, sizeof(r->opaques[0]),
+            if (snap_scratch_resize((void **)&r->opaques, sizeof(r->opaques[0]),
                             &r->opaque_size, r->opaque_count + 1)) {
                 JS_ThrowOutOfMemory(ctx);
                 return -1;
@@ -3104,7 +3143,7 @@ static int snap_read_cell_headers(SnapReader *r)
         return -1;
     if (n > (r->bc.buf_end - r->bc.ptr))
         return snap_error(r, "truncated snapshot");
-    if (snap_resize(r->rt, (void **)&r->cells, sizeof(r->cells[0]),
+    if (snap_scratch_resize((void **)&r->cells, sizeof(r->cells[0]),
                     &r->cell_size, r->cell_count + n))
         return snap_error(r, "out of memory");
     for(i = 0; i < n; i++) {
@@ -3203,8 +3242,8 @@ static int snap_read_atoms(SnapReader *r)
         return -1;
     if (n > s->buf_end - s->ptr)
         return snap_error(r, "truncated snapshot");
-    tab = js_realloc_rt(r->rt, s->idx_to_atom,
-                        sizeof(s->idx_to_atom[0]) * max_int(s->idx_to_atom_count + n, 1));
+    tab = snap_scratch_realloc(s->idx_to_atom,
+                               sizeof(s->idx_to_atom[0]) * max_int(s->idx_to_atom_count + n, 1));
     if (!tab)
         return snap_error(r, "out of memory");
     s->idx_to_atom = tab;
@@ -3252,7 +3291,7 @@ static int snap_read_strings(SnapReader *r)
         return -1;
     if (n > r->bc.buf_end - r->bc.ptr)
         return snap_error(r, "truncated snapshot");
-    if (snap_resize(r->rt, (void **)&r->strs, sizeof(r->strs[0]),
+    if (snap_scratch_resize((void **)&r->strs, sizeof(r->strs[0]),
                     &r->str_size, r->str_count + n))
         return snap_error(r, "out of memory");
     for(i = 0; i < n; i++) {
@@ -3471,7 +3510,7 @@ static int snap_read_patched_body(SnapReader *r, int idx, uint32_t len)
         return snap_error(r, "invalid delta body");
     mid = patch_end - r->bc.ptr;
     size = prefix + mid + suffix;
-    body = js_malloc_rt(r->rt, max_int(size, 1));
+    body = snap_scratch_realloc(NULL, max_int(size, 1));
     if (!body)
         return snap_error(r, "out of memory");
     memcpy(body, base_body, prefix);
@@ -3480,7 +3519,7 @@ static int snap_read_patched_body(SnapReader *r, int idx, uint32_t len)
     r->bc.buf_start = r->bc.ptr = body;
     r->bc.buf_end = body + size;
     ret = snap_read_body(r, idx, size);
-    js_free_rt(r->rt, body);
+    snap_scratch_free(body);
     r->bc.buf_start = start;
     r->bc.ptr = patch_end;
     r->bc.buf_end = end;
@@ -3570,8 +3609,8 @@ static void snap_reader_free(SnapReader *r)
 
     for(i = 0; i < r->opaque_count; i++)
         JS_FreeValueRT(rt, r->opaques[i].saved);
-    js_free_rt(rt, r->opaques);
-    js_free_rt(rt, r->fixups);
+    snap_scratch_free(r->opaques);
+    snap_scratch_free(r->fixups);
     for(i = 0; i < r->cell_count; i++) {
         SnapRCell *c = &r->cells[i];
         if (c->ptr) {
@@ -3579,16 +3618,16 @@ static void snap_reader_free(SnapReader *r)
             snap_cell_free(rt, &c1);
         }
     }
-    js_free_rt(rt, r->cells);
-    js_free_rt(rt, r->obj_flags);
-    js_free_rt(rt, r->base_body_ptrs);
-    js_free_rt(rt, r->base_body_lens);
+    snap_scratch_free(r->cells);
+    snap_scratch_free(r->obj_flags);
+    snap_scratch_free(r->base_body_ptrs);
+    snap_scratch_free(r->base_body_lens);
     for(i = 0; i < r->str_count; i++)
         JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_STRING, r->strs[i]));
-    js_free_rt(rt, r->strs);
+    snap_scratch_free(r->strs);
     for(i = 0; i < r->bc.idx_to_atom_count; i++)
         JS_FreeAtomRT(rt, r->bc.idx_to_atom[i]);
-    js_free_rt(rt, r->bc.idx_to_atom);
+    snap_scratch_free(r->bc.idx_to_atom);
     snap_natives_free(rt, &r->natives);
 }
 
@@ -3642,8 +3681,8 @@ int JS_ReadSnapshot(JSRuntime *rt, const uint8_t *buf, size_t buf_len,
         snap_read_cell_headers(r))
         goto fail;
     r->base_cell_count = r->cell_count;
-    r->base_body_ptrs = js_mallocz_rt(rt, sizeof(r->base_body_ptrs[0]) * max_int(r->cell_count, 1));
-    r->base_body_lens = js_mallocz_rt(rt, sizeof(r->base_body_lens[0]) * max_int(r->cell_count, 1));
+    r->base_body_ptrs = snap_scratch_mallocz(sizeof(r->base_body_ptrs[0]) * max_int(r->cell_count, 1));
+    r->base_body_lens = snap_scratch_mallocz(sizeof(r->base_body_lens[0]) * max_int(r->cell_count, 1));
     if (!r->base_body_ptrs || !r->base_body_lens) {
         snap_error(r, "out of memory");
         goto fail;
@@ -3692,7 +3731,7 @@ int JS_ReadSnapshot(JSRuntime *rt, const uint8_t *buf, size_t buf_len,
         r->delta_bodies.end = delta + delta_len;
     }
 
-    r->obj_flags = js_mallocz_rt(rt, max_int(r->cell_count, 1));
+    r->obj_flags = snap_scratch_mallocz(max_int(r->cell_count, 1));
     if (!r->obj_flags) {
         snap_error(r, "out of memory");
         goto fail;
