@@ -378,13 +378,18 @@ struct ImageValue {
 pub struct HeapImage {
     /// The base of the captured region: the pointers in `bytes` point into it.
     base: usize,
+    /// The words of the spans, one after the other: the image is sparse, it holds no free
+    /// block's contents.
     bytes: Box<[u64]>,
+    /// The words of the region the image covers, holes included.
+    words: usize,
     size: usize,
     /// The words of `bytes` which hold pointers into the region, as offsets from its base.
     slots: Box<[u32]>,
-    /// The ranges of words a copy needs, as `(start, end)`: all of them but the free blocks'
-    /// contents, which a copy may leave as they are. In ascending order.
-    spans: Box<[(u32, u32)]>,
+    /// The ranges of words a copy needs, as `(start, end, at)`, with `at` where `bytes` holds
+    /// them: all of them but the free blocks' contents, which a copy may leave as they are. In
+    /// ascending order.
+    spans: Box<[(u32, u32, u32)]>,
     rt: usize,
     contexts: Vec<usize>,
     roots: Vec<ImageValue>,
@@ -587,13 +592,23 @@ impl HeapImage {
         // the state holds counted copies of the values: copy the memory without them
         drop((held, held_natives, sb.state));
         // the free blocks as they are now, after those drops
-        let spans = unsafe { live_spans(sa.base, n) };
-        let bytes: Box<[u64]> = wa.into();
+        let ranges = unsafe { live_spans(sa.base, n) };
+        let mut bytes = Vec::with_capacity(ranges.iter().map(|&(a, b)| (b - a) as usize).sum());
+        let spans = ranges
+            .iter()
+            .map(|&(a, b)| {
+                let at = bytes.len() as u32;
+                bytes.extend_from_slice(&wa[a as usize..b as usize]);
+                (a, b, at)
+            })
+            .collect();
+        let bytes: Box<[u64]> = bytes.into();
         drop(lock_b);
         drop(lock_a);
         Ok(HeapImage {
             base: sa.base,
             bytes,
+            words: n,
             size: sa.size,
             slots: slots.into(),
             spans,
@@ -607,14 +622,14 @@ impl HeapImage {
         })
     }
 
-    /// The bytes of memory the image holds.
+    /// The bytes of the region the image covers, free blocks included.
     pub fn len(&self) -> usize {
-        self.bytes.len() * 8
+        self.words * 8
     }
 
-    /// Whether the image holds no memory (it never does: a runtime has some).
+    /// Whether the image covers no memory (it never does: a runtime has some).
     pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
+        self.words == 0
     }
 
     /// Of the pages of `page` bytes the image spans, how many a copy at `base` no longer holds
@@ -625,31 +640,24 @@ impl HeapImage {
     pub unsafe fn changed_pages(&self, base: usize, page: usize) -> (usize, usize) {
         let delta = (base as u64).wrapping_sub(self.base as u64);
         let words = page / 8;
-        let now = core::slice::from_raw_parts(base as *const u64, self.bytes.len());
+        let now = core::slice::from_raw_parts(base as *const u64, self.words);
         let mut slots = self.slots.iter().peekable();
+        let pages = self.words.div_ceil(words);
         // a copy leaves free blocks' contents as they were in its region: not changes
-        let mut live = alloc::vec![false; self.bytes.len()];
-        for &(a, b) in self.spans.iter() {
-            live[a as usize..b as usize].fill(true);
-        }
-        let mut changed = 0;
-        let pages = self.bytes.len().div_ceil(words);
-        for p in 0..pages {
-            let end = ((p + 1) * words).min(self.bytes.len());
-            let mut dirty = false;
-            #[allow(clippy::needless_range_loop)] // `i` indexes the image, the copy and the slots
-            for i in p * words..end {
-                let mut expected = self.bytes[i];
+        let mut dirty = alloc::vec![false; pages];
+        for &(start, end, at) in self.spans.iter() {
+            for i in start as usize..end as usize {
+                let mut expected = self.bytes[at as usize + i - start as usize];
                 if slots.peek() == Some(&&(i as u32)) {
                     slots.next();
                     expected = expected.wrapping_add(delta);
                 }
-                if live[i] && now[i] != expected {
-                    dirty = true;
+                if now[i] != expected {
+                    dirty[i / words] = true;
                 }
             }
-            changed += dirty as usize;
         }
+        let changed = dirty.iter().filter(|&&d| d).count();
         (changed, pages)
     }
 
@@ -658,9 +666,10 @@ impl HeapImage {
         self.slots.len()
     }
 
-    /// The bytes of the image a copy copies: all but the contents of its free blocks.
+    /// The bytes the image holds, which a copy copies: all of its region but the contents of
+    /// its free blocks.
     pub fn copied(&self) -> usize {
-        self.spans.iter().map(|&(a, b)| (b - a) as usize * 8).sum()
+        self.bytes.len() * 8
     }
 
     /// A new runtime, in `region` (of the size of the image's region), whose memory is a copy of
@@ -690,14 +699,14 @@ impl HeapImage {
             let src = self.bytes.as_ptr();
             let dst = base as *mut u64;
             let delta = (base as u64).wrapping_sub(self.base as u64);
-            let len = self.bytes.len();
             let slots = &self.slots[..];
             let mut first = 0;
-            for &(start, end) in self.spans.iter() {
-                let (mut at, end) = (start as usize, (end as usize).min(len));
+            for &(start, end, packed) in self.spans.iter() {
+                let (mut at, end) = (start as usize, end as usize);
                 while at < end {
                     let stop = (at + CHUNK).min(end);
-                    ptr::copy_nonoverlapping(src.add(at), dst.add(at), stop - at);
+                    let from = src.add(packed as usize + (at - start as usize));
+                    ptr::copy_nonoverlapping(from, dst.add(at), stop - at);
                     // the chunk's slots, found with a search so that the loop over them is a
                     // plain one over a slice (no bounds or end checks per pointer); free blocks
                     // hold none past their link
