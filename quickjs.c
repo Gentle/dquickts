@@ -619,6 +619,8 @@ typedef enum {
 #define JS_INTERRUPT_COUNTER_INIT 10000
 #endif
 
+#define JS_CLOSURE_SHAPES 3
+
 struct JSContext {
     JSGCObjectHeader header; /* must come first */
     JSRuntime *rt;
@@ -636,6 +638,9 @@ struct JSContext {
     JSShape *mapped_arguments_shape;  /* shape for mapped arguments objects */
     JSShape *regexp_shape;  /* shape for regexp objects */
     JSShape *regexp_result_shape;  /* shape for regexp result objects */
+    /* shapes of the closures js_closure() makes, once one was made the slow
+       way: [JS_FUNC_NORMAL without and with 'prototype', JS_FUNC_ASYNC] */
+    JSShape *closure_shapes[JS_CLOSURE_SHAPES];
     /* shapes of the Error objects with a 'message' property, created
        on first use (see js_get_error_shape()) */
     JSShape *error_shape[JS_NATIVE_ERROR_COUNT + 1];
@@ -3319,6 +3324,10 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
 
     if (ctx->regexp_result_shape)
         mark_func(rt, &ctx->regexp_result_shape->header);
+    for(i = 0; i < JS_CLOSURE_SHAPES; i++) {
+        if (ctx->closure_shapes[i])
+            mark_func(rt, &ctx->closure_shapes[i]->header);
+    }
 
     for(i = 0; i <= JS_NATIVE_ERROR_COUNT; i++) {
         if (ctx->error_shape[i])
@@ -3403,6 +3412,8 @@ void __JS_FreeContext(JSContext *ctx)
     js_free_shape_null(ctx->rt, ctx->mapped_arguments_shape);
     js_free_shape_null(ctx->rt, ctx->regexp_shape);
     js_free_shape_null(ctx->rt, ctx->regexp_result_shape);
+    for(i = 0; i < JS_CLOSURE_SHAPES; i++)
+        js_free_shape_null(ctx->rt, ctx->closure_shapes[i]);
     for(i = 0; i <= JS_NATIVE_ERROR_COUNT; i++)
         js_free_shape_null(ctx->rt, ctx->error_shape[i]);
     for(i = 0; i < JS_OBJECT_FROM_SHAPES; i++)
@@ -7290,6 +7301,35 @@ static void js_function_set_properties(JSContext *ctx, JSValueConst func_obj,
                            JS_AtomToString(ctx, name), JS_PROP_CONFIGURABLE);
 }
 
+static BOOL js_function_shape_ok(JSShape *sh, JSObject *proto, BOOL with_prototype);
+
+/* a new object of the function class 'class_id', with Function.prototype as
+   prototype and its 'length' and 'name' set: from the shape such functions
+   share (ctx->closure_shapes[0]) once there is one */
+static JSValue js_new_function_object(JSContext *ctx, JSClassID class_id,
+                                      JSAtom name, int len)
+{
+    JSShape *sh = ctx->closure_shapes[0];
+    JSValue obj;
+
+    if (likely(sh)) {
+        JSProperty props[2];
+        props[0].u.value = JS_NewInt32(ctx, len);
+        props[1].u.value = JS_AtomToString(ctx, name);
+        if (JS_IsException(props[1].u.value))
+            return JS_EXCEPTION;
+        return JS_NewObjectFromShape(ctx, js_dup_shape(sh), class_id, props);
+    }
+    obj = JS_NewObjectProtoClass(ctx, ctx->function_proto, class_id);
+    if (JS_IsException(obj))
+        return obj;
+    js_function_set_properties(ctx, obj, name, len);
+    sh = JS_VALUE_GET_OBJ(obj)->shape;
+    if (js_function_shape_ok(sh, get_proto_obj(ctx->function_proto), FALSE))
+        ctx->closure_shapes[0] = js_dup_shape(sh);
+    return obj;
+}
+
 static BOOL js_class_has_bytecode(JSClassID class_id)
 {
     return (class_id == JS_CLASS_BYTECODE_FUNCTION ||
@@ -7486,8 +7526,15 @@ JSValue JS_NewCFunctionData2(JSContext *ctx, JSCFunctionData *func,
     JSValue func_obj;
     int i;
 
-    func_obj = JS_NewObjectProtoClass(ctx, ctx->function_proto,
-                                      JS_CLASS_C_FUNCTION_DATA);
+    name_atom = JS_ATOM_empty_string;
+    if (name && *name) {
+        name_atom = JS_NewAtom(ctx, name);
+        if (name_atom == JS_ATOM_NULL)
+            return JS_EXCEPTION;
+    }
+    func_obj = js_new_function_object(ctx, JS_CLASS_C_FUNCTION_DATA,
+                                      name_atom, length);
+    JS_FreeAtom(ctx, name_atom);
     if (JS_IsException(func_obj))
         return func_obj;
     s = js_malloc(ctx, sizeof(*s) + data_len * sizeof(JSValue));
@@ -7502,16 +7549,6 @@ JSValue JS_NewCFunctionData2(JSContext *ctx, JSCFunctionData *func,
     for(i = 0; i < data_len; i++)
         s->data[i] = JS_DupValue(ctx, data[i]);
     JS_SetOpaque(func_obj, s);
-    name_atom = JS_ATOM_empty_string;
-    if (name && *name) {
-        name_atom = JS_NewAtom(ctx, name);
-        if (name_atom == JS_ATOM_NULL) {
-            JS_FreeValue(ctx, func_obj);
-            return JS_EXCEPTION;
-        }
-    }
-    js_function_set_properties(ctx, func_obj, name_atom, length);
-    JS_FreeAtom(ctx, name_atom);
     return func_obj;
 }
 
@@ -20646,6 +20683,62 @@ static const uint16_t func_kind_to_class_id[] = {
     [JS_FUNC_ASYNC_GENERATOR] = JS_CLASS_ASYNC_GENERATOR_FUNCTION,
 };
 
+/* the slot of ctx->closure_shapes for the closures of 'b', or -1 */
+static int js_closure_shape_slot(const JSFunctionBytecode *b)
+{
+    if (b->func_kind == JS_FUNC_NORMAL)
+        return b->has_prototype;
+    if (b->func_kind == JS_FUNC_ASYNC)
+        return 2;
+    return -1;
+}
+
+/* the properties a closure of 'b' gets, in the order of 'sh', which has them
+   all: FALSE if 'sh' has others */
+static BOOL js_closure_props(JSContext *ctx, JSShape *sh, JSFunctionBytecode *b,
+                             JSAtom name_atom, JSProperty *props)
+{
+    JSShapeProperty *prs = get_shape_prop(sh);
+    int i;
+
+    for(i = 0; i < sh->prop_count; i++, prs++) {
+        switch(prs->atom) {
+        case JS_ATOM_length:
+            props[i].u.value = JS_NewInt32(ctx, b->defined_arg_count);
+            break;
+        case JS_ATOM_name:
+            props[i].u.value = JS_AtomToString(ctx, name_atom);
+            break;
+        case JS_ATOM_prototype:
+            props[i].u.init.realm_and_id =
+                (uintptr_t)JS_DupContext(ctx) | JS_AUTOINIT_ID_PROTOTYPE;
+            props[i].u.init.opaque = NULL;
+            break;
+        default:
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+/* whether 'sh', the shape of a function just made the slow way, can be the
+   shape of all the functions of its kind: shared (hashed), with 'proto', and
+   only the properties 'length', 'name' and (if 'with_prototype') 'prototype',
+   in that order, as js_function_set_properties() and js_closure() add them */
+static BOOL js_function_shape_ok(JSShape *sh, JSObject *proto, BOOL with_prototype)
+{
+    JSShapeProperty *prs = get_shape_prop(sh);
+    int n = with_prototype ? 3 : 2;
+
+    if (!sh->is_hashed || sh->prop_count != n || sh->deleted_prop_count != 0 ||
+        sh->proto != proto)
+        return FALSE;
+    return prs[0].atom == JS_ATOM_length && prs[0].flags == JS_PROP_CONFIGURABLE &&
+        prs[1].atom == JS_ATOM_name && prs[1].flags == JS_PROP_CONFIGURABLE &&
+        (n == 2 || (prs[2].atom == JS_ATOM_prototype &&
+                    prs[2].flags == (JS_PROP_WRITABLE | JS_PROP_AUTOINIT)));
+}
+
 static JSValue js_closure(JSContext *ctx, JSValue bfunc,
                           JSVarRef **cur_var_refs,
                           JSStackFrame *sf, BOOL is_eval)
@@ -20653,8 +20746,37 @@ static JSValue js_closure(JSContext *ctx, JSValue bfunc,
     JSFunctionBytecode *b;
     JSValue func_obj;
     JSAtom name_atom;
+    JSShape *sh;
+    int slot;
 
     b = JS_VALUE_GET_PTR(bfunc);
+    name_atom = b->func_name;
+    if (name_atom == JS_ATOM_NULL)
+        name_atom = JS_ATOM_empty_string;
+    slot = js_closure_shape_slot(b);
+    if (slot >= 0 && (sh = ctx->closure_shapes[slot]) != NULL) {
+        /* the shape of the closures of this kind, with their properties set
+           at once instead of defined one by one */
+        JSProperty props[3];
+        js_closure_props(ctx, sh, b, name_atom, props);
+        if (JS_IsException(props[1].u.value)) {
+            if (b->has_prototype)
+                JS_FreeContext((JSContext *)(props[2].u.init.realm_and_id & ~(uintptr_t)3));
+            JS_FreeValue(ctx, bfunc);
+            return JS_EXCEPTION;
+        }
+        func_obj = JS_NewObjectFromShape(ctx, js_dup_shape(sh),
+                                         func_kind_to_class_id[b->func_kind], props);
+        if (JS_IsException(func_obj)) {
+            JS_FreeValue(ctx, bfunc);
+            return JS_EXCEPTION;
+        }
+        if (b->has_prototype)
+            JS_SetConstructorBit(ctx, func_obj, TRUE);
+        /* bfunc is freed when func_obj is freed */
+        return js_closure2(ctx, func_obj, b, cur_var_refs, sf, is_eval, NULL);
+    }
+
     func_obj = JS_NewObjectClass(ctx, func_kind_to_class_id[b->func_kind]);
     if (JS_IsException(func_obj)) {
         JS_FreeValue(ctx, bfunc);
@@ -20665,9 +20787,6 @@ static JSValue js_closure(JSContext *ctx, JSValue bfunc,
         /* bfunc has been freed */
         goto fail;
     }
-    name_atom = b->func_name;
-    if (name_atom == JS_ATOM_NULL)
-        name_atom = JS_ATOM_empty_string;
     js_function_set_properties(ctx, func_obj, name_atom,
                                b->defined_arg_count);
 
@@ -20693,6 +20812,12 @@ static JSValue js_closure(JSContext *ctx, JSValue bfunc,
         JS_DefineAutoInitProperty(ctx, func_obj, JS_ATOM_prototype,
                                   JS_AUTOINIT_ID_PROTOTYPE, NULL,
                                   JS_PROP_WRITABLE);
+    }
+    if (slot >= 0 && !ctx->closure_shapes[slot]) {
+        sh = JS_VALUE_GET_OBJ(func_obj)->shape;
+        if (js_function_shape_ok(sh, get_proto_obj(ctx->class_proto[func_kind_to_class_id[b->func_kind]]),
+                                 b->has_prototype))
+            ctx->closure_shapes[slot] = js_dup_shape(sh);
     }
     return func_obj;
  fail:
@@ -68287,8 +68412,8 @@ static int js_create_resolving_functions(JSContext *ctx,
     sr->already_resolved = FALSE; /* must be shared between the two functions */
     ret = 0;
     for(i = 0; i < 2; i++) {
-        obj = JS_NewObjectProtoClass(ctx, ctx->function_proto,
-                                     JS_CLASS_PROMISE_RESOLVE_FUNCTION + i);
+        obj = js_new_function_object(ctx, JS_CLASS_PROMISE_RESOLVE_FUNCTION + i,
+                                     JS_ATOM_empty_string, 1);
         if (JS_IsException(obj))
             goto fail;
         s = js_malloc(ctx, sizeof(*s));
@@ -68305,7 +68430,6 @@ static int js_create_resolving_functions(JSContext *ctx,
         s->presolved = sr;
         s->promise = JS_DupValue(ctx, promise);
         JS_SetOpaque(obj, s);
-        js_function_set_properties(ctx, obj, JS_ATOM_empty_string, 1);
         resolving_funcs[i] = obj;
     }
     js_promise_resolve_function_free_resolved(ctx->rt, sr);
