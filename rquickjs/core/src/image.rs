@@ -897,6 +897,65 @@ mod test {
         copy.runtime.run_gc().await;
     }
 
+    /// The shapes a context keeps for the closures it makes are pointers into the region like
+    /// any other: a copy makes closures of every kind from them, at its own address.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_copy_makes_closures_from_the_cached_shapes() {
+        let boot = async |slot| {
+            let rt = runtime(Region::reserve(slot, SIZE).unwrap()).unwrap();
+            let ctx = AsyncContext::full(&rt).await.unwrap();
+            ctx.async_with(async |ctx| {
+                // a closure of each kind, so that the cache is filled before the capture
+                ctx.eval::<(), _>(
+                    r#"globalThis.made = [function f(a, b) {}, (x) => x, async function g() {},
+                        new Promise(() => {})];"#,
+                )
+                .catch(&ctx)
+                .unwrap();
+            })
+            .await;
+            rt.run_gc().await;
+            (rt, ctx)
+        };
+        let (rt_a, ctx_a) = boot(150).await;
+        let (rt_b, ctx_b) = boot(151).await;
+        let image = HeapImage::capture(
+            ImageSource { runtime: &rt_a, contexts: core::slice::from_ref(&ctx_a), roots: &[] },
+            ImageSource { runtime: &rt_b, contexts: core::slice::from_ref(&ctx_b), roots: &[] },
+        )
+        .await
+        .unwrap();
+        drop((ctx_a, ctx_b, rt_a, rt_b));
+        for slot in [152, 153] {
+            let copy = image
+                .instantiate(Region::reserve(slot, SIZE).unwrap())
+                .await
+                .unwrap();
+            let ctx = copy.contexts.into_iter().next().unwrap();
+            let out: String = ctx
+                .async_with(async |ctx| {
+                    ctx.eval::<String, _>(
+                        r#"const fs = [function h(a, b, c) { return a + b + c; }, (x, y) => x * y,
+                            async function k(z) { return z; }];
+                        let resolve; new Promise((r) => { resolve = r; });
+                        const p = fs[0].prototype;
+                        JSON.stringify([fs.map((f) => [f.name, f.length, "prototype" in f]),
+                            fs[0](1, 2, 3), fs[1](4, 5), typeof p, p.constructor === fs[0],
+                            new fs[0]() instanceof fs[0], resolve.length, resolve.name,
+                            Object.getOwnPropertyNames(fs[1]).join()])"#,
+                    )
+                    .catch(&ctx)
+                    .unwrap()
+                })
+                .await;
+            assert_eq!(
+                out,
+                r#"[[["h",3,true],["",2,false],["k",1,false]],6,20,"object",true,true,1,"","length,name"]"#
+            );
+            copy.runtime.run_gc().await;
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn copies_of_a_runtime() {
         let (rt_a, ctx_a, root_a) = booted(100).await;
