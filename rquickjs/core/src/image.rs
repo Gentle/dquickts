@@ -34,8 +34,10 @@ pub const MAX_SLOTS: usize = 0x2000;
 
 const MAGIC: u64 = u64::from_le_bytes(*b"rqjsregn");
 
-/// Size classes of blocks: powers of two from `1 << MIN_CLASS` bytes.
-const MIN_CLASS: usize = 5;
+/// Size classes of blocks: a block of class `c` holds `1 << c` bytes, from `1 << MIN_CLASS`,
+/// after its header. Sizes that are powers of two fit exactly: QuickJS asks for 4 KiB arenas,
+/// which with the header counted in the class took blocks of 8 KiB.
+const MIN_CLASS: usize = 4;
 const CLASSES: usize = 33;
 const HEADER: usize = 16;
 
@@ -158,8 +160,12 @@ impl Region {
     }
 
     fn class_of(size: usize) -> usize {
-        let total = (size + HEADER).max(1 << MIN_CLASS);
-        total.next_power_of_two().trailing_zeros() as usize
+        size.max(1 << MIN_CLASS).next_power_of_two().trailing_zeros() as usize
+    }
+
+    /// The bytes a block of `class` takes, its header included.
+    const fn block_size(class: usize) -> usize {
+        (1 << class) + HEADER
     }
 }
 
@@ -187,10 +193,10 @@ unsafe impl Allocator for Region {
             block
         } else {
             let block = state.top;
-            if end - block < 1 << class {
+            if end - block < Self::block_size(class) {
                 return ptr::null_mut();
             }
-            state.top = block + (1 << class);
+            state.top = block + Self::block_size(class);
             block
         };
         unsafe {
@@ -216,7 +222,7 @@ unsafe impl Allocator for Region {
         let class = *(block as *const usize);
         let state = self.state();
         if state.scrub != 0 {
-            ptr::write_bytes(ptr, 0, (1 << class) - HEADER);
+            ptr::write_bytes(ptr, 0, 1 << class);
         }
         *(ptr as *mut usize) = state.free[class];
         state.free[class] = block;
@@ -240,7 +246,7 @@ unsafe impl Allocator for Region {
 
     unsafe fn usable_size(ptr: *mut u8) -> usize {
         let class = *((ptr as usize - HEADER) as *const usize);
-        (1 << class) - HEADER
+        1 << class
     }
 }
 
