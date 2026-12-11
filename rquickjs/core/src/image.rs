@@ -627,15 +627,20 @@ impl HeapImage {
             let dst = base as *mut u64;
             let delta = (base as u64).wrapping_sub(self.base as u64);
             let len = self.bytes.len();
-            let mut slots = self.slots.iter().map(|&i| i as usize).peekable();
+            let slots = &self.slots[..];
             let mut at = 0;
+            let mut first = 0;
             while at < len {
                 let end = (at + CHUNK).min(len);
                 ptr::copy_nonoverlapping(src.add(at), dst.add(at), end - at);
-                while let Some(i) = slots.next_if(|&i| i < end) {
-                    let w = dst.add(i);
+                // the chunk's slots, found with a search so that the loop over them is a plain
+                // one over a slice (no bounds or end checks per pointer)
+                let last = first + slots[first..].partition_point(|&i| (i as usize) < end);
+                for &i in &slots[first..last] {
+                    let w = dst.add(i as usize);
                     *w = (*w).wrapping_add(delta);
                 }
+                first = last;
                 at = end;
             }
 
