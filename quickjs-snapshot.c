@@ -637,6 +637,11 @@ typedef struct JSSnapshotBase {
     SnapMap str_map; /* string or rope -> index */
 } JSSnapshotBase;
 
+void JS_SetSnapshotKeepBase(JSRuntime *rt, int keep)
+{
+    rt->snapshot_skip_base = !keep;
+}
+
 void JS_DropSnapshotBase(JSRuntime *rt)
 {
     JSSnapshotBase *base = rt->snapshot_base;
@@ -3797,7 +3802,7 @@ int JS_ReadSnapshot(JSRuntime *rt, const uint8_t *buf, size_t buf_len,
                               host->opaque) < 0)
             goto fail;
     }
-    if (r->base_id && snap_attach_read_base(r))
+    if (r->base_id && !rt->snapshot_skip_base && snap_attach_read_base(r))
         goto fail;
     ret = 0;
     goto done;

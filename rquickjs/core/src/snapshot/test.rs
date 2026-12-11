@@ -198,6 +198,29 @@ fn write(ctx: &Context, host: &SnapshotHost, kind: SnapshotKind) -> Vec<u8> {
     ctx.with(|ctx| ctx.write_snapshot(host, kind, &[])).unwrap()
 }
 
+/// A runtime told not to keep the base it reads works the same, but has no base to write
+/// deltas of.
+#[test]
+fn a_base_read_without_keeping_it() {
+    let host = host();
+    let (_rt, ctx) = setup(&host);
+    eval::<()>(&ctx, "var total = 0; function step(n) { total = add(total, n); return total; }");
+    let base = write(&ctx, &host, SnapshotKind::Base);
+    eval::<i32>(&ctx, "step(2)");
+    let delta = write(&ctx, &host, SnapshotKind::Delta);
+
+    let rt = Runtime::new().unwrap();
+    rt.set_snapshot_keep_base(false);
+    let restored = rt.read_snapshot(&host, &base, Some(&delta)).unwrap();
+    let ctx = restored.contexts[0].clone();
+    assert_eq!(eval::<i32>(&ctx, "step(3)"), 5);
+    ctx.with(|ctx| {
+        assert!(ctx.write_snapshot(&host, SnapshotKind::Delta, &[]).is_err());
+        // a full snapshot needs no base
+        ctx.write_snapshot(&host, SnapshotKind::Full, &[]).unwrap();
+    });
+}
+
 const LOOP: &str = "let s = 0; for (let i = 0; i < 300000; i++) s += i % 7; s";
 const LOOP_RESULT: i32 = {
     let mut s = 0;

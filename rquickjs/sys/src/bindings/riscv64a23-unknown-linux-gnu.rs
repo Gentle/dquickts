@@ -2279,6 +2279,7 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn JS_DropSnapshotBase(rt: *mut JSRuntime);
+    pub fn JS_SetSnapshotKeepBase(rt: *mut JSRuntime, keep: ::core::ffi::c_int);
 }
 unsafe extern "C" {
     pub fn JS_FreeSnapshotResult(rt: *mut JSRuntime, res: *mut JSSnapshotResult);

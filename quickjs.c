@@ -443,6 +443,7 @@ struct JSRuntime {
     /* base of the incremental snapshots (JS_SNAPSHOT_BASE), NULL if none.
        It references every cell, atom and string of the base. */
     struct JSSnapshotBase *snapshot_base;
+    BOOL snapshot_skip_base; /* JS_ReadSnapshot() attaches no base */
     void *user_opaque;
     /* run in LIFO order at the end of JS_FreeRuntime() */
     struct JSRuntimeFinalizerState *finalizers;
