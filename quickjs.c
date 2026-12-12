@@ -311,7 +311,14 @@ typedef struct {
     JSMallocState malloc_state;
     /* zero small blocks when they are freed (see JS_SetScrubFreed()) */
     BOOL scrub_freed;
+    /* small blocks freed last, still counted as used in their arena,
+       linked by their first word: the next allocations of their size take
+       them back without the arena bookkeeping */
+    void *cache[JS_MALLOC_BLOCK_SIZE_COUNT];
+    uint8_t cache_len[JS_MALLOC_BLOCK_SIZE_COUNT];
 } JSMallocContext;
+
+#define JS_MALLOC_CACHE_LEN 16
 
 /* end JS Malloc */
 
@@ -1883,6 +1890,12 @@ static void *__js_malloc(JSMallocContext *s, size_t size)
             struct list_head *el, *head;
             
             block_size_idx = get_block_size_index(total_size);
+            if (s->cache[block_size_idx]) {
+                void *ptr = s->cache[block_size_idx];
+                s->cache[block_size_idx] = *(void **)ptr;
+                s->cache_len[block_size_idx]--;
+                return ptr;
+            }
             block_size = js_malloc_block_sizes[block_size_idx];
             head = &s->free_arena_list[block_size_idx];
             el = head->next;
@@ -1931,6 +1944,8 @@ static void *__js_calloc(JSMallocContext *s, size_t count, size_t size)
     return ptr;
 }
 
+static void __js_free_small(JSMallocContext *s, JSMallocBlockHeader *b);
+
 static void __js_free(JSMallocContext *s, void *ptr)
 {
     JSMallocBlockHeader *b;
@@ -1938,7 +1953,19 @@ static void __js_free(JSMallocContext *s, void *ptr)
     if (!ptr)
         return;
     b = container_of(ptr, JSMallocBlockHeader, user_data);
-    if (unlikely(b->u.block_idx == FREE_NIL)) {
+    if (likely(b->u.block_idx != FREE_NIL)) {
+        unsigned int block_size_idx = b->block_size_idx;
+        if (likely(s->cache_len[block_size_idx] < JS_MALLOC_CACHE_LEN) &&
+            !s->scrub_freed) {
+            *(void **)ptr = s->cache[block_size_idx];
+            s->cache[block_size_idx] = ptr;
+            s->cache_len[block_size_idx]++;
+        } else {
+            __js_free_small(s, b);
+        }
+        return;
+    }
+    {
         /* large or zero size block */
         if (b == get_zero_size_block(s)) {
             /* nothing to do */
@@ -1949,7 +1976,13 @@ static void __js_free(JSMallocContext *s, void *ptr)
 #endif
             s->mf.js_free(&s->malloc_state, lb);
         }
-    } else {
+    }
+}
+
+/* give a small block back to its arena */
+static void __js_free_small(JSMallocContext *s, JSMallocBlockHeader *b)
+{
+    {
         unsigned int block_idx = b->u.block_idx;
         unsigned int block_size_idx = b->block_size_idx;
         unsigned int block_size = js_malloc_block_sizes[block_size_idx];
@@ -1971,6 +2004,21 @@ static void __js_free(JSMallocContext *s, void *ptr)
             list_del(&ar->free_link);
             s->mf.js_free(&s->malloc_state, ar);
         }
+    }
+}
+
+/* give the cached blocks back to their arenas */
+static void js_malloc_flush_cache(JSMallocContext *s)
+{
+    int i;
+    void *ptr;
+
+    for(i = 0; i < JS_MALLOC_BLOCK_SIZE_COUNT; i++) {
+        while ((ptr = s->cache[i]) != NULL) {
+            s->cache[i] = *(void **)ptr;
+            __js_free_small(s, container_of(ptr, JSMallocBlockHeader, user_data));
+        }
+        s->cache_len[i] = 0;
     }
 }
 
@@ -3162,6 +3210,7 @@ void JS_FreeRuntime(JSRuntime *rt)
         if (rt->rt_info)
             printf("\n");
     }
+    js_malloc_flush_cache(&rt->malloc_ctx);
     if (check_dump_flag(rt, JS_DUMP_LEAKS)) {
         JSMallocState *s = &rt->malloc_ctx.malloc_state;
         if (s->malloc_count > 1) {
@@ -3177,6 +3226,7 @@ void JS_FreeRuntime(JSRuntime *rt)
         abort();
 #endif
 
+    js_malloc_flush_cache(&rt->malloc_ctx);
     {
         JSMallocState ms = rt->malloc_ctx.malloc_state;
         rt->malloc_ctx.mf.js_free(&ms, rt);
@@ -61894,6 +61944,9 @@ int JS_GetHostWords(JSRuntime *rt, void **words, int max)
 void JS_SetScrubFreed(JSRuntime *rt, BOOL enable)
 {
     rt->malloc_ctx.scrub_freed = enable;
+    /* the cached blocks are zeroed now, as freed ones */
+    if (enable)
+        js_malloc_flush_cache(&rt->malloc_ctx);
 }
 
 int JS_GetContexts(JSRuntime *rt, JSContext **ctxs, int max)
