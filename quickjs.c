@@ -20245,6 +20245,40 @@ exception:
     return -1;
 }
 
+/* {...source} into the new object 'pt' (no property yet): when 'source'
+   is an ordinary object with the same prototype whose properties are all
+   enumerable, writable and configurable data properties (so that getting
+   them runs no code), 'pt' takes the shape of 'source' and copies of its
+   values. Return TRUE if done, FALSE if the general case applies, -1 on
+   exception. */
+static int js_copy_to_new_object(JSContext *ctx, JSObject *pt, JSObject *ps)
+{
+    JSShape *sh = ps->shape;
+    JSShapeProperty *prs;
+    JSProperty *tab;
+    uint32_t i;
+
+    if (pt->class_id != JS_CLASS_OBJECT || ps->class_id != JS_CLASS_OBJECT ||
+        pt->shape->prop_count != 0 || !pt->extensible ||
+        !sh->is_hashed || sh->deleted_prop_count != 0 ||
+        sh->proto != pt->shape->proto || sh->prop_count == 0)
+        return FALSE;
+    for(i = 0, prs = get_shape_prop(sh); i < sh->prop_count; i++, prs++) {
+        if (prs->flags != JS_PROP_C_W_E)
+            return FALSE;
+    }
+    tab = js_malloc(ctx, sizeof(tab[0]) * sh->prop_size);
+    if (!tab)
+        return -1;
+    for(i = 0; i < sh->prop_count; i++)
+        tab[i].u.value = JS_DupValue(ctx, ps->prop[i].u.value);
+    js_free(ctx, pt->prop);
+    js_free_shape(ctx->rt, pt->shape);
+    pt->shape = js_dup_shape(sh);
+    pt->prop = tab;
+    return TRUE;
+}
+
 static __exception int JS_CopyDataProperties(JSContext *ctx,
                                              JSValueConst target,
                                              JSValueConst source,
@@ -20267,6 +20301,12 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
         pexcl = JS_VALUE_GET_OBJ(excluded);
 
     p = JS_VALUE_GET_OBJ(source);
+
+    if (!setprop && !pexcl && JS_VALUE_GET_TAG(target) == JS_TAG_OBJECT) {
+        ret = js_copy_to_new_object(ctx, JS_VALUE_GET_OBJ(target), p);
+        if (ret)
+            return ret < 0 ? -1 : 0;
+    }
 
     gpn_flags = JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK | JS_GPN_ENUM_ONLY;
     if (p->is_exotic) {

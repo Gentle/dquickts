@@ -1056,6 +1056,42 @@ function test_regexp_char_set_search()
     assert(/b/y.exec("ab"), null);
 }
 
+function test_object_keys_and_spread()
+{
+    var s = Symbol("s"), o, c, d, k;
+    o = { b: 1, 1: "one", a: 2, 0: "zero" };
+    o[s] = 3;
+    Object.defineProperty(o, "h", { value: 4, enumerable: false });
+    assert(Object.keys(o).join(), "0,1,b,a");
+    assert(Object.getOwnPropertyNames(o).join(), "0,1,b,a,h");
+    assert(Object.keys([5, 6, , 7]).join(), "0,1,3");
+    assert(Object.keys(new Uint8Array(2)).join(), "0,1");
+    assert(Object.keys(new String("xy")).join(), "0,1");
+    assert(Object.keys(new Proxy({ a: 1, b: 2 }, { ownKeys: function () { return ["b", "a"]; } })).join(), "b,a");
+    /* spread into a new object */
+    c = { ...o };
+    assert(Object.keys(c).join(), "0,1,b,a");
+    assert(c[s], 3);
+    assert("h" in c, false);
+    c.b = 9; c.z = 1;
+    assert(o.b, 1); assert("z" in o, false);
+    o.q = 5;
+    assert("q" in c, false);
+    d = { ...Object.freeze({ a: 1 }) };
+    d.a = 2;
+    assert(d.a, 2); assert(Object.isFrozen(d), false);
+    d = { ...Object.defineProperty({}, "y", { value: 2, enumerable: true }) };
+    assert(Object.getOwnPropertyDescriptor(d, "y").writable, true);
+    k = 0;
+    d = { ...{ get v() { k++; return 7; }, w: 1 } };
+    assert(d.v, 7); assert(k, 1);
+    o = { a: 1, b: 2 }; delete o.a;
+    assert(JSON.stringify({ ...o }), '{"b":2}');
+    assert(JSON.stringify({ ...{ x: 1 }, y: 2, ...{ x: 3 } }), '{"x":3,"y":2}');
+    o = Object.create(null); o.k = 1;
+    assert(Object.getPrototypeOf({ ...o }), Object.prototype);
+}
+
 function test_regexp_possessive_ranges()
 {
     var re, a;
@@ -2066,6 +2102,7 @@ test_bitwise_float_operands();
 test_native_calls();
 test_regexp_char_set_search();
 test_regexp_possessive_ranges();
+test_object_keys_and_spread();
 test_symbol();
 test_map();
 test_weak_map();
