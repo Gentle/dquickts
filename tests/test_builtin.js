@@ -1056,6 +1056,38 @@ function test_regexp_char_set_search()
     assert(/b/y.exec("ab"), null);
 }
 
+function test_field_reads_through_arrays_and_strings()
+{
+    var a = [1, 2, 3], s = "hello", r = "", i, so, ta;
+    assert(a.length, 3); assert(typeof a.map, "function"); assert(a.foo, undefined);
+    Array.prototype.extra = "E";
+    assert(a.extra, "E");
+    delete Array.prototype.extra;
+    assert(a.extra, undefined);
+    Object.defineProperty(Array.prototype, "g", { get: function () { return this.length * 10; }, configurable: true });
+    assert(a.g, 30);
+    delete Array.prototype.g;
+    a[100] = 4; a.x = "x";
+    assert(a.length, 101); assert(a.x, "x");
+    assert(s.length, 5); assert(s.toUpperCase(), "HELLO"); assert(s.nope, undefined);
+    for (i = 0; i < 1000; i++) r += "ab";
+    assert(r.length, 2000); assert(r.charAt(3), "b");
+    String.prototype.shout = function () { return this.toUpperCase() + "!"; };
+    assert("hi".shout(), "HI!");
+    delete String.prototype.shout;
+    Object.defineProperty(String.prototype, "kind", { get: function () { "use strict"; return typeof this; }, configurable: true });
+    assert("x".kind, "string");
+    delete String.prototype.kind;
+    so = new String("abc");
+    assert(so.length, 3); assert(so[1], "b");
+    ta = new Uint8Array(4);
+    Object.prototype.Infinity = "inf";
+    assert(ta.Infinity, undefined); assert([].Infinity, "inf"); assert("x".Infinity, "inf");
+    delete Object.prototype.Infinity;
+    assert(new Proxy([], { get: function (t, k) { return k === "length" ? 42 : t[k]; } }).length, 42);
+    assert_throws(TypeError, function () { return null.x; });
+}
+
 function test_object_keys_and_spread()
 {
     var s = Symbol("s"), o, c, d, k;
@@ -2103,6 +2135,7 @@ test_native_calls();
 test_regexp_char_set_search();
 test_regexp_possessive_ranges();
 test_object_keys_and_spread();
+test_field_reads_through_arrays_and_strings();
 test_symbol();
 test_map();
 test_weak_map();

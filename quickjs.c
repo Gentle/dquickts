@@ -23947,19 +23947,24 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 obj = sp[-1];                                           \
                 if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {   \
                     p = JS_VALUE_GET_OBJ(obj);                          \
+                name ## _walk:                                          \
                     for(;;) {                                           \
                         prs = find_own_property(&pr, p, atom);          \
                         if (prs) {                                      \
                             /* found */                                 \
-                            if (unlikely(prs->flags & JS_PROP_TMASK))   \
-                                    goto name ## _slow_path;            \
+                            if (unlikely(prs->flags & JS_PROP_TMASK)) { \
+                                obj = JS_MKPTR(JS_TAG_OBJECT, p);       \
+                                goto name ## _slow_path;                \
+                            }                                           \
                             val = JS_DupValue(ctx, pr->u.value);        \
                             break;                                      \
                         }                                               \
-                        if (unlikely(p->is_exotic)) {                   \
-                            /* XXX: should avoid the slow path for arrays \
-                               and typed arrays by ensuring that 'prop' is \
-                               not numeric */                           \
+                        /* an array or a String object is exotic only   \
+                           for its indexes (see JS_GetPropertyInternal()) */ \
+                        if (unlikely(p->is_exotic) &&                   \
+                            (__JS_AtomIsTaggedInt(atom) ||              \
+                             (p->class_id != JS_CLASS_ARRAY &&          \
+                              p->class_id != JS_CLASS_STRING))) {       \
                             obj = JS_MKPTR(JS_TAG_OBJECT, p);           \
                             goto name ## _slow_path;                    \
                         }                                               \
@@ -23968,6 +23973,19 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                             val = JS_UNDEFINED;                         \
                             break;                                      \
                         }                                               \
+                    }                                                   \
+                } else if ((JS_VALUE_GET_TAG(obj) == JS_TAG_STRING ||   \
+                            JS_VALUE_GET_TAG(obj) == JS_TAG_STRING_ROPE) && \
+                           !__JS_AtomIsTaggedInt(atom)) {               \
+                    /* a string: its length, or a property of           \
+                       String.prototype */                              \
+                    if (atom == JS_ATOM_length) {                       \
+                        val = JS_NewInt32(ctx, JS_VALUE_GET_TAG(obj) == JS_TAG_STRING ? \
+                                          JS_VALUE_GET_STRING(obj)->len : \
+                                          JS_VALUE_GET_STRING_ROPE(obj)->len); \
+                    } else {                                            \
+                        p = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_STRING]); \
+                        goto name ## _walk;                             \
                     }                                                   \
                 } else {                                                \
                 name ## _slow_path:                                     \
