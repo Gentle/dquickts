@@ -1056,6 +1056,84 @@ function test_regexp_char_set_search()
     assert(/b/y.exec("ab"), null);
 }
 
+function test_object_keys_and_spread()
+{
+    var s = Symbol("s"), o, c, d, k;
+    o = { b: 1, 1: "one", a: 2, 0: "zero" };
+    o[s] = 3;
+    Object.defineProperty(o, "h", { value: 4, enumerable: false });
+    assert(Object.keys(o).join(), "0,1,b,a");
+    assert(Object.getOwnPropertyNames(o).join(), "0,1,b,a,h");
+    assert(Object.keys([5, 6, , 7]).join(), "0,1,3");
+    assert(Object.keys(new Uint8Array(2)).join(), "0,1");
+    assert(Object.keys(new String("xy")).join(), "0,1");
+    assert(Object.keys(new Proxy({ a: 1, b: 2 }, { ownKeys: function () { return ["b", "a"]; } })).join(), "b,a");
+    /* spread into a new object */
+    c = { ...o };
+    assert(Object.keys(c).join(), "0,1,b,a");
+    assert(c[s], 3);
+    assert("h" in c, false);
+    c.b = 9; c.z = 1;
+    assert(o.b, 1); assert("z" in o, false);
+    o.q = 5;
+    assert("q" in c, false);
+    d = { ...Object.freeze({ a: 1 }) };
+    d.a = 2;
+    assert(d.a, 2); assert(Object.isFrozen(d), false);
+    d = { ...Object.defineProperty({}, "y", { value: 2, enumerable: true }) };
+    assert(Object.getOwnPropertyDescriptor(d, "y").writable, true);
+    k = 0;
+    d = { ...{ get v() { k++; return 7; }, w: 1 } };
+    assert(d.v, 7); assert(k, 1);
+    o = { a: 1, b: 2 }; delete o.a;
+    assert(JSON.stringify({ ...o }), '{"b":2}');
+    assert(JSON.stringify({ ...{ x: 1 }, y: 2, ...{ x: 3 } }), '{"x":3,"y":2}');
+    o = Object.create(null); o.k = 1;
+    assert(Object.getPrototypeOf({ ...o }), Object.prototype);
+}
+
+function test_regexp_possessive_ranges()
+{
+    var re, a;
+    /* a loop over a range the continuation cannot match */
+    assert(/^[_$a-zA-Z][_$a-zA-Z0-9]*$/.test("data_1"), true);
+    assert(/^[_$a-zA-Z][_$a-zA-Z0-9]*$/.test("a-b"), false);
+    assert(/^[_$a-zA-Z][_$a-zA-Z0-9]*$/.test("1a"), false);
+    assert(/^[0-9a-z]+$/.test(""), false);
+    assert(/[0-9]+\./.exec("ab12.3")[0], "12.");
+    assert(/[0-9]+\./.exec("12"), null);
+    assert(/[a-c]+[x-z]/.exec("aabbcz")[0], "aabbcz");
+    assert(/x[^"]*"/.exec('xab"c"')[0], 'xab"');
+    assert(/[a-z]+$/m.exec("ab1\ncd")[0], "cd");
+    /* a continuation which can match the range still backtracks */
+    assert(/a[bc]*c/.exec("abcbcb")[0], "abcbc");
+    assert(/[a-c]+[c-e]/.exec("abce")[0], "abce");
+    assert(/[a-z]*[a-z0-9]/.exec("abc")[0], "abc");
+    /* two-byte and unicode strings */
+    assert(/^[a-z\u00e9]+$/.test("caf\u00e9"), true);
+    assert(/[\u{1F600}-\u{1F64F}]+$/u.exec("a\u{1F600}\u{1F601}")[0], "\u{1F600}\u{1F601}");
+    assert(/[^a]*$/u.exec("ba\u{1F600}")[0], "\u{1F600}");
+    /* an anchored pattern matches only at the start */
+    assert(/^ab/.test("xab"), false);
+    re = /^ab/g; re.lastIndex = 2;
+    assert(re.test("abab"), false); assert(re.lastIndex, 0);
+    assert("abab".replace(/^ab/g, "-"), "-ab");
+    assert(/^a|b/.exec("xb")[0], "b");
+    assert(/^a/m.exec("x\na").index, 2);
+    /* test() without the result array, and with an exec of its own */
+    re = /a/g;
+    assert(re.test("aa"), true); assert(re.lastIndex, 1);
+    assert(re.test("aa"), true); assert(re.lastIndex, 2);
+    assert(re.test("aa"), false); assert(re.lastIndex, 0);
+    re = /a/; re.exec = function () { return {}; };
+    assert(re.test("zzz"), true);
+    re = /a/; re.exec = function () { return 1; };
+    assert_throws(TypeError, function () { re.test("a"); });
+    assert_throws(TypeError, function () { RegExp.prototype.test.call({}, "a"); });
+    a = /(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)/.exec("abcdefghij");
+    assert(a.length, 11); assert(a[10], "j");
+}
+
 function test_regexp()
 {
     var a, str;
@@ -2023,6 +2101,8 @@ test_regexp();
 test_bitwise_float_operands();
 test_native_calls();
 test_regexp_char_set_search();
+test_regexp_possessive_ranges();
+test_object_keys_and_spread();
 test_symbol();
 test_map();
 test_weak_map();

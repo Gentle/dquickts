@@ -2299,6 +2299,12 @@ unsafe extern "C" {
     pub fn JS_LoadRuntimeHostFields(rt: *mut JSRuntime, fields: *const JSRuntimeHostFields);
 }
 unsafe extern "C" {
+    pub fn JS_NewRuntimeShell(
+        mf: *const JSMallocFunctions,
+        opaque: *mut ::core::ffi::c_void,
+    ) -> *mut JSRuntime;
+}
+unsafe extern "C" {
     pub fn JS_GetHostWords(
         rt: *mut JSRuntime,
         words: *mut *mut ::core::ffi::c_void,

@@ -219,6 +219,42 @@ impl RawRuntime {
         })
     }
 
+    /// A runtime only fit to receive a heap image (`JS_NewRuntimeShell`): the copy brings
+    /// the atoms, the classes (those of [`Opaque::initialize`] included) and the shapes.
+    #[cfg(feature = "image")]
+    pub unsafe fn new_image_shell<A>(
+        opaque: Opaque<'static>,
+        allocator: A,
+        #[cfg(feature = "parallel")] pending_free: Receiver<NonNull<qjs::JSContext>>,
+    ) -> Result<Self>
+    where
+        A: Allocator + 'static,
+    {
+        let allocator = AllocatorHolder::new(allocator);
+        let functions = AllocatorHolder::functions::<A>();
+        let opaque_ptr = allocator.opaque_ptr();
+
+        let rt = qjs::JS_NewRuntimeShell(&functions, opaque_ptr as _);
+
+        let rt = NonNull::new(rt).ok_or(Error::Allocation)?;
+
+        Self::add_dump_flags(rt.as_ptr());
+
+        let opaque = Box::into_raw(Box::new(opaque));
+        unsafe { qjs::JS_SetRuntimeOpaque(rt.as_ptr(), opaque as *mut _) };
+        Self::install_interrupt_handler(rt);
+
+        Ok(RawRuntime {
+            rt,
+            info: None,
+            allocator: Some(allocator),
+            #[cfg(feature = "loader")]
+            loader: None,
+            #[cfg(feature = "parallel")]
+            pending_free,
+        })
+    }
+
     pub fn update_stack_top(&self) {
         #[cfg(feature = "parallel")]
         unsafe {

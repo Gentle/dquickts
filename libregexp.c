@@ -524,6 +524,7 @@ static __maybe_unused void lre_dump_bytecode(const uint8_t *buf,
         case REOP_split_next_first:
         case REOP_lookahead:
         case REOP_negative_lookahead:
+        case REOP_range_poss:
             val = get_u32(buf + pos + 1);
             val += (pos + 5);
             printf(" %u", val);
@@ -2539,6 +2540,153 @@ static void *lre_bytecode_realloc(void *opaque, void *ptr, size_t size)
    Return NULL if error and allocate an error message in *perror_msg,
    otherwise the compiled bytecode and its length in plen.
 */
+static int re_op_len(const uint8_t *p)
+{
+    int len = reopcode_info[p[0]].size;
+    switch(p[0]) {
+    case REOP_range:
+    case REOP_range_i:
+        len += get_u16(p + 1) * 4;
+        break;
+    case REOP_range32:
+    case REOP_range32_i:
+        len += get_u16(p + 1) * 8;
+        break;
+    case REOP_back_reference:
+    case REOP_back_reference_i:
+    case REOP_backward_back_reference:
+    case REOP_backward_back_reference_i:
+        len += p[1];
+        break;
+    }
+    return len;
+}
+
+/* The ranges of a REOP_range (16 bit bounds, a last bound of 0xffff
+   standing for infinity) contain c. */
+static inline BOOL re_range_has(const uint8_t *range, uint32_t c)
+{
+    int n = get_u16(range + 1);
+    const uint8_t *r = range + 3;
+    uint32_t low, high;
+    int idx_min, idx_max, idx;
+
+    if (c < get_u16(r))
+        return FALSE;
+    high = get_u16(r + (n - 1) * 4 + 2);
+    if (c >= 0xffff && high == 0xffff)
+        return TRUE;
+    if (c > high)
+        return FALSE;
+    idx_min = 0;
+    idx_max = n - 1;
+    while (idx_min <= idx_max) {
+        idx = (idx_min + idx_max) / 2;
+        low = get_u16(r + idx * 4);
+        high = get_u16(r + idx * 4 + 2);
+        if (c < low)
+            idx_max = idx - 1;
+        else if (c > high)
+            idx_min = idx + 1;
+        else
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/* What follows a greedy loop over the range fails wherever the range
+   matches one more char: the loop never has to give chars back. */
+static BOOL re_range_ends_at(const uint8_t *range, const uint8_t *next)
+{
+    int i, j, n, n2;
+
+    switch(next[0]) {
+    case REOP_line_end:
+        return TRUE;
+    case REOP_line_end_m:
+        return !re_range_has(range, '\n') && !re_range_has(range, '\r') &&
+            !re_range_has(range, CP_LS) && !re_range_has(range, CP_PS);
+    case REOP_save_end:
+        return next[1] == 0 && next[2] == REOP_match;
+    case REOP_char:
+        return !re_range_has(range, get_u16(next + 1));
+    case REOP_range:
+        n = get_u16(range + 1);
+        n2 = get_u16(next + 1);
+        for(i = 0; i < n; i++) {
+            for(j = 0; j < n2; j++) {
+                if (get_u16(range + 3 + i * 4) <= get_u16(next + 5 + j * 4) &&
+                    get_u16(next + 3 + j * 4) <= get_u16(range + 5 + i * 4))
+                    return FALSE;
+            }
+        }
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+/* [...]* and [...]+ whose continuation cannot match the range (as in
+   /^[a-z]*$/ or /[0-9]+\./) consume the chars in one loop instead of
+   pushing a backtrack state per char:
+     split_next_first L; R: range; goto R-5; L:  ->  goto P; R: range; P: range_poss R; L:
+     R: range; split_goto_first R; L:            ->  R: range; range_poss R; L: */
+static void re_possessive_ranges(uint8_t *bc, int len)
+{
+    int pos, rl, target;
+    uint8_t *p, *r;
+
+    pos = 0;
+    while (pos < len) {
+        p = bc + pos;
+        if (p[0] == REOP_split_next_first && pos + 5 < len &&
+            bc[pos + 5] == REOP_range) {
+            r = p + 5;
+            rl = re_op_len(r);
+            /* the goto back to the split, then L right after it */
+            if (pos + 5 + rl + 5 < len && r[rl] == REOP_goto &&
+                (int)get_u32(r + rl + 1) == -(5 + rl + 5) &&
+                (int)get_u32(p + 1) == rl + 5 &&
+                re_range_ends_at(r, r + rl + 5)) {
+                p[0] = REOP_goto;
+                put_u32(p + 1, rl);
+                r[rl] = REOP_range_poss;
+                put_u32(r + rl + 1, -(rl + 5));
+                pos += 5 + rl + 5;
+                continue;
+            }
+        }
+        if (p[0] == REOP_range) {
+            rl = re_op_len(p);
+            if (pos + rl + 5 < len && p[rl] == REOP_split_goto_first) {
+                target = (int)get_u32(p + rl + 1);
+                if (target == -(rl + 5) && re_range_ends_at(p, p + rl + 5)) {
+                    p[rl] = REOP_range_poss;
+                    pos += rl + 5;
+                    continue;
+                }
+            }
+        }
+        pos += re_op_len(p);
+    }
+}
+
+/* Without the sticky flag, the bytecode starts with a search for the
+   match position. A pattern starting with ^ (not multiline) only matches
+   at the start: the search would only try positions that fail. */
+static void re_drop_anchored_search(REParseState *s, BOOL is_sticky)
+{
+    uint8_t *bc = s->byte_code.buf + RE_HEADER_LEN;
+    int len = s->byte_code.size - RE_HEADER_LEN;
+
+    if (is_sticky || len < 14 || bc[0] != REOP_split_goto_first ||
+        bc[11] != REOP_save_start || bc[12] != 0 ||
+        bc[13] != REOP_line_start)
+        return;
+    memmove(bc, bc + 11, len - 11);
+    s->byte_code.size -= 11;
+}
+
 uint8_t *lre_compile(int *plen, char *error_msg, int error_msg_size,
                      const char *buf, size_t buf_len, int re_flags,
                      void *opaque)
@@ -2604,6 +2752,10 @@ uint8_t *lre_compile(int *plen, char *error_msg, int error_msg_size,
         re_parse_out_of_memory(s);
         goto error;
     }
+
+    re_drop_anchored_search(s, is_sticky);
+    re_possessive_ranges(s->byte_code.buf + RE_HEADER_LEN,
+                         s->byte_code.size - RE_HEADER_LEN);
 
     register_count = compute_register_count(s->byte_code.buf, s->byte_code.size);
     if (register_count < 0) {
@@ -3339,6 +3491,24 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
             if (cptr == s->cbuf)
                 goto no_match;
             PREV_CHAR(cptr, s->cbuf, cbuf_type);
+            break;
+        case REOP_range_poss:
+            {
+                const uint8_t *range = pc + 4 + (int)get_u32(pc);
+                pc += 4;
+                if (cbuf_type == 0) {
+                    while (cptr < cbuf_end && re_range_has(range, *cptr))
+                        cptr++;
+                } else {
+                    while (cptr < cbuf_end) {
+                        const uint8_t *cptr1 = cptr;
+                        GET_CHAR(c, cptr1, cbuf_end, cbuf_type);
+                        if (!re_range_has(range, c))
+                            break;
+                        cptr = cptr1;
+                    }
+                }
+            }
             break;
         default:
 #ifdef DUMP_EXEC

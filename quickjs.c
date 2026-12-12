@@ -311,7 +311,14 @@ typedef struct {
     JSMallocState malloc_state;
     /* zero small blocks when they are freed (see JS_SetScrubFreed()) */
     BOOL scrub_freed;
+    /* small blocks freed last, still counted as used in their arena,
+       linked by their first word: the next allocations of their size take
+       them back without the arena bookkeeping */
+    void *cache[JS_MALLOC_BLOCK_SIZE_COUNT];
+    uint8_t cache_len[JS_MALLOC_BLOCK_SIZE_COUNT];
 } JSMallocContext;
+
+#define JS_MALLOC_CACHE_LEN 16
 
 /* end JS Malloc */
 
@@ -1883,6 +1890,12 @@ static void *__js_malloc(JSMallocContext *s, size_t size)
             struct list_head *el, *head;
             
             block_size_idx = get_block_size_index(total_size);
+            if (s->cache[block_size_idx]) {
+                void *ptr = s->cache[block_size_idx];
+                s->cache[block_size_idx] = *(void **)ptr;
+                s->cache_len[block_size_idx]--;
+                return ptr;
+            }
             block_size = js_malloc_block_sizes[block_size_idx];
             head = &s->free_arena_list[block_size_idx];
             el = head->next;
@@ -1931,6 +1944,8 @@ static void *__js_calloc(JSMallocContext *s, size_t count, size_t size)
     return ptr;
 }
 
+static void __js_free_small(JSMallocContext *s, JSMallocBlockHeader *b);
+
 static void __js_free(JSMallocContext *s, void *ptr)
 {
     JSMallocBlockHeader *b;
@@ -1938,7 +1953,19 @@ static void __js_free(JSMallocContext *s, void *ptr)
     if (!ptr)
         return;
     b = container_of(ptr, JSMallocBlockHeader, user_data);
-    if (unlikely(b->u.block_idx == FREE_NIL)) {
+    if (likely(b->u.block_idx != FREE_NIL)) {
+        unsigned int block_size_idx = b->block_size_idx;
+        if (likely(s->cache_len[block_size_idx] < JS_MALLOC_CACHE_LEN) &&
+            !s->scrub_freed) {
+            *(void **)ptr = s->cache[block_size_idx];
+            s->cache[block_size_idx] = ptr;
+            s->cache_len[block_size_idx]++;
+        } else {
+            __js_free_small(s, b);
+        }
+        return;
+    }
+    {
         /* large or zero size block */
         if (b == get_zero_size_block(s)) {
             /* nothing to do */
@@ -1949,7 +1976,13 @@ static void __js_free(JSMallocContext *s, void *ptr)
 #endif
             s->mf.js_free(&s->malloc_state, lb);
         }
-    } else {
+    }
+}
+
+/* give a small block back to its arena */
+static void __js_free_small(JSMallocContext *s, JSMallocBlockHeader *b)
+{
+    {
         unsigned int block_idx = b->u.block_idx;
         unsigned int block_size_idx = b->block_size_idx;
         unsigned int block_size = js_malloc_block_sizes[block_size_idx];
@@ -1971,6 +2004,21 @@ static void __js_free(JSMallocContext *s, void *ptr)
             list_del(&ar->free_link);
             s->mf.js_free(&s->malloc_state, ar);
         }
+    }
+}
+
+/* give the cached blocks back to their arenas */
+static void js_malloc_flush_cache(JSMallocContext *s)
+{
+    int i;
+    void *ptr;
+
+    for(i = 0; i < JS_MALLOC_BLOCK_SIZE_COUNT; i++) {
+        while ((ptr = s->cache[i]) != NULL) {
+            s->cache[i] = *(void **)ptr;
+            __js_free_small(s, container_of(ptr, JSMallocBlockHeader, user_data));
+        }
+        s->cache_len[i] = 0;
     }
 }
 
@@ -2491,6 +2539,40 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
  fail:
     JS_FreeRuntime(rt);
     return NULL;
+}
+
+/* A runtime whose memory a heap image is about to replace: allocated where
+   JS_NewRuntime2() would put it, with what a host sets before the copy
+   (its host fields, see JS_SaveRuntimeHostFields()), but without the
+   atoms, classes and shapes the image replaces. Until the copy, only host
+   fields may be set; JS_FreeRuntime() leaves its memory to the
+   allocator's region. */
+JSRuntime *JS_NewRuntimeShell(const JSMallocFunctions *mf, void *opaque)
+{
+    JSRuntime *rt;
+    JSMallocState ms;
+
+    memset(&ms, 0, sizeof(ms));
+    ms.opaque = opaque;
+    ms.malloc_limit = -1;
+
+    rt = mf->js_calloc(&ms, 1, sizeof(JSRuntime));
+    if (!rt)
+        return NULL;
+    rt->resume_value = JS_UNDEFINED;
+    rt->malloc_ctx.mf = *mf;
+    rt->malloc_ctx.malloc_state = ms;
+    init_list_head(&rt->context_list);
+    init_list_head(&rt->gc_obj_list);
+    init_list_head(&rt->gc_zero_ref_count_list);
+    init_list_head(&rt->weakref_list);
+    init_list_head(&rt->job_list);
+    rt->async_context = JS_UNDEFINED;
+    rt->current_exception = JS_UNINITIALIZED;
+    rt->stack_size = JS_DEFAULT_STACK_SIZE;
+    JS_UpdateStackTop(rt);
+    rt->abandoned = TRUE;
+    return rt;
 }
 
 void *JS_GetRuntimeOpaque(JSRuntime *rt)
@@ -3128,6 +3210,7 @@ void JS_FreeRuntime(JSRuntime *rt)
         if (rt->rt_info)
             printf("\n");
     }
+    js_malloc_flush_cache(&rt->malloc_ctx);
     if (check_dump_flag(rt, JS_DUMP_LEAKS)) {
         JSMallocState *s = &rt->malloc_ctx.malloc_state;
         if (s->malloc_count > 1) {
@@ -3143,6 +3226,7 @@ void JS_FreeRuntime(JSRuntime *rt)
         abort();
 #endif
 
+    js_malloc_flush_cache(&rt->malloc_ctx);
     {
         JSMallocState ms = rt->malloc_ctx.malloc_state;
         rt->malloc_ctx.mf.js_free(&ms, rt);
@@ -20211,6 +20295,40 @@ exception:
     return -1;
 }
 
+/* {...source} into the new object 'pt' (no property yet): when 'source'
+   is an ordinary object with the same prototype whose properties are all
+   enumerable, writable and configurable data properties (so that getting
+   them runs no code), 'pt' takes the shape of 'source' and copies of its
+   values. Return TRUE if done, FALSE if the general case applies, -1 on
+   exception. */
+static int js_copy_to_new_object(JSContext *ctx, JSObject *pt, JSObject *ps)
+{
+    JSShape *sh = ps->shape;
+    JSShapeProperty *prs;
+    JSProperty *tab;
+    uint32_t i;
+
+    if (pt->class_id != JS_CLASS_OBJECT || ps->class_id != JS_CLASS_OBJECT ||
+        pt->shape->prop_count != 0 || !pt->extensible ||
+        !sh->is_hashed || sh->deleted_prop_count != 0 ||
+        sh->proto != pt->shape->proto || sh->prop_count == 0)
+        return FALSE;
+    for(i = 0, prs = get_shape_prop(sh); i < sh->prop_count; i++, prs++) {
+        if (prs->flags != JS_PROP_C_W_E)
+            return FALSE;
+    }
+    tab = js_malloc(ctx, sizeof(tab[0]) * sh->prop_size);
+    if (!tab)
+        return -1;
+    for(i = 0; i < sh->prop_count; i++)
+        tab[i].u.value = JS_DupValue(ctx, ps->prop[i].u.value);
+    js_free(ctx, pt->prop);
+    js_free_shape(ctx->rt, pt->shape);
+    pt->shape = js_dup_shape(sh);
+    pt->prop = tab;
+    return TRUE;
+}
+
 static __exception int JS_CopyDataProperties(JSContext *ctx,
                                              JSValueConst target,
                                              JSValueConst source,
@@ -20233,6 +20351,12 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
         pexcl = JS_VALUE_GET_OBJ(excluded);
 
     p = JS_VALUE_GET_OBJ(source);
+
+    if (!setprop && !pexcl && JS_VALUE_GET_TAG(target) == JS_TAG_OBJECT) {
+        ret = js_copy_to_new_object(ctx, JS_VALUE_GET_OBJ(target), p);
+        if (ret)
+            return ret < 0 ? -1 : 0;
+    }
 
     gpn_flags = JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK | JS_GPN_ENUM_ONLY;
     if (p->is_exotic) {
@@ -22539,12 +22663,22 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 goto exception;
             BREAK;
         CASE(OP_push_empty_string):
-            *sp++ = JS_AtomToString(ctx, JS_ATOM_empty_string);
+            *sp++ = JS_DupValue(ctx, JS_MKPTR(JS_TAG_STRING, rt->atom_array[JS_ATOM_empty_string]));
             BREAK;
 #endif
         CASE(OP_push_atom_value):
-            *sp++ = JS_AtomToValue(ctx, get_u32(pc));
-            pc += 4;
+            {
+                JSAtom atom = get_u32(pc);
+                JSAtomStruct *pa;
+                pc += 4;
+                /* a string literal: the atom's string */
+                if (likely(!__JS_AtomIsTaggedInt(atom)) &&
+                    (pa = rt->atom_array[atom])->atom_type == JS_ATOM_TYPE_STRING) {
+                    *sp++ = JS_DupValue(ctx, JS_MKPTR(JS_TAG_STRING, pa));
+                } else {
+                    *sp++ = JS_AtomToValue(ctx, atom);
+                }
+            }
             BREAK;
         CASE(OP_undefined):
             *sp++ = JS_UNDEFINED;
@@ -25162,7 +25296,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 op1 = sp[-1];
                 atom = js_operator_typeof(ctx, op1);
                 JS_FreeValue(ctx, op1);
-                sp[-1] = JS_AtomToString(ctx, atom);
+                /* a predefined string atom */
+                sp[-1] = JS_DupValue(ctx, JS_MKPTR(JS_TAG_STRING, rt->atom_array[atom]));
             }
             BREAK;
         CASE(OP_delete):
@@ -52747,6 +52882,25 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
     if (JS_IsException(obj))
         return JS_EXCEPTION;
     p = JS_VALUE_GET_OBJ(obj);
+    if (kind == JS_ITERATOR_KIND_KEY && (!p->is_exotic || p->fast_array)) {
+        /* no code runs while the keys of an ordinary object or a fast
+           array are listed: they are all still there, and enumerable if
+           JS_GetOwnPropertyNamesInternal() says so */
+        JSValue *tab;
+        if (JS_GetOwnPropertyNamesInternal(ctx, &atoms, &len, p, flags))
+            goto exception;
+        r = js_allocate_fast_array(ctx, len);
+        if (JS_IsException(r))
+            goto exception;
+        tab = JS_VALUE_GET_OBJ(r)->u.array.u.values;
+        for(i = 0; i < len; i++) {
+            val = JS_AtomToValue(ctx, atoms[i].atom);
+            if (JS_IsException(val))
+                goto exception;
+            tab[i] = val;
+        }
+        goto done;
+    }
     if (JS_GetOwnPropertyNamesInternal(ctx, &atoms, &len, p, flags & ~JS_GPN_ENUM_ONLY))
         goto exception;
     r = JS_NewArray(ctx);
@@ -61790,6 +61944,9 @@ int JS_GetHostWords(JSRuntime *rt, void **words, int max)
 void JS_SetScrubFreed(JSRuntime *rt, BOOL enable)
 {
     rt->malloc_ctx.scrub_freed = enable;
+    /* the cached blocks are zeroed now, as freed ones */
+    if (enable)
+        js_malloc_flush_cache(&rt->malloc_ctx);
 }
 
 int JS_GetContexts(JSRuntime *rt, JSContext **ctxs, int max)
@@ -62648,14 +62805,17 @@ static force_inline int js_regexp_set_lastIndex(JSContext *ctx, JSValueConst thi
     return 0;
 }
 
-static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
-                              int argc, JSValueConst *argv)
+/* RegExpBuiltinExec. With test_only, the match returns JS_TRUE instead of
+   the result array, which nothing could observe being made. */
+static JSValue js_regexp_exec_internal(JSContext *ctx, JSValueConst this_val,
+                                       JSValueConst arg, BOOL test_only)
 {
     JSRegExp *re = js_get_regexp(ctx, this_val, TRUE);
     JSString *str;
     JSValue t, ret, str_val, obj, groups;
     JSValue indices, indices_groups;
     uint8_t *re_bytecode;
+    uint8_t *capture_buf[16];
     uint8_t **capture, *str_buf;
     int rc, capture_count, shift, i, re_flags, alloc_count;
     int64_t last_index;
@@ -62666,7 +62826,7 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
     if (!re)
         return JS_EXCEPTION;
 
-    str_val = JS_ToString(ctx, argv[0]);
+    str_val = JS_ToString(ctx, arg);
     if (JS_IsException(str_val))
         return JS_EXCEPTION;
 
@@ -62688,7 +62848,9 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
     }
     str = JS_VALUE_GET_STRING(str_val);
     alloc_count = lre_get_alloc_count(re_bytecode);
-    if (alloc_count > 0) {
+    if (alloc_count <= countof(capture_buf)) {
+        capture = capture_buf;
+    } else {
         capture = js_malloc(ctx, sizeof(capture[0]) * alloc_count);
         if (!capture)
             goto fail;
@@ -62723,6 +62885,10 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
             if (js_regexp_set_lastIndex(ctx, this_val,
                                         (capture[1] - str_buf) >> shift) < 0)
                 goto fail;
+        }
+        if (test_only) {
+            ret = JS_TRUE;
+            goto fail;
         }
         prop_flags = JS_PROP_C_W_E | JS_PROP_THROW;
         group_name_ptr = lre_get_groupnames(re_bytecode);
@@ -62861,8 +63027,15 @@ fail:
     JS_FreeValue(ctx, str_val);
     JS_FreeValue(ctx, groups);
     JS_FreeValue(ctx, obj);
-    js_free(ctx, capture);
+    if (capture != capture_buf)
+        js_free(ctx, capture);
     return ret;
+}
+
+static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
+                              int argc, JSValueConst *argv)
+{
+    return js_regexp_exec_internal(ctx, this_val, argv[0], FALSE);
 }
 
 /* XXX: add group names support */
@@ -62874,6 +63047,7 @@ static JSValue js_regexp_replace(JSContext *ctx, JSValueConst this_val, JSValueC
     JSValue str_val;
     uint8_t *re_bytecode;
     int ret;
+    uint8_t *capture_buf[16];
     uint8_t **capture, *str_buf;
     int capture_count, alloc_count, shift, re_flags;
     int next_src_pos, start, end;
@@ -62910,7 +63084,9 @@ static JSValue js_regexp_replace(JSContext *ctx, JSValueConst this_val, JSValueC
             goto fail;
     }
     alloc_count = lre_get_alloc_count(re_bytecode);
-    if (alloc_count > 0) {
+    if (alloc_count <= countof(capture_buf)) {
+        capture = capture_buf;
+    } else {
         capture = js_malloc(ctx, sizeof(capture[0]) * alloc_count);
         if (!capture)
             goto fail;
@@ -62970,11 +63146,13 @@ static JSValue js_regexp_replace(JSContext *ctx, JSValueConst this_val, JSValueC
     if (string_buffer_concat(b, str, next_src_pos, str->len))
         goto fail;
     JS_FreeValue(ctx, str_val);
-    js_free(ctx, capture);
+    if (capture != capture_buf)
+        js_free(ctx, capture);
     return string_buffer_end(b);
 fail:
     JS_FreeValue(ctx, str_val);
-    js_free(ctx, capture);
+    if (capture != capture_buf)
+        js_free(ctx, capture);
     string_buffer_free(b);
     return JS_EXCEPTION;
 }
@@ -63006,7 +63184,27 @@ static JSValue js_regexp_test(JSContext *ctx, JSValueConst this_val,
     JSValue val;
     BOOL ret;
 
-    val = JS_RegExpExec(ctx, this_val, argv[0]);
+    JSValue method;
+
+    if (!JS_IsObject(this_val))
+        return JS_ThrowTypeErrorNotAnObject(ctx);
+    /* the builtin exec need not make the result array test() drops */
+    method = JS_GetProperty(ctx, this_val, JS_ATOM_exec);
+    if (JS_IsException(method))
+        return JS_EXCEPTION;
+    if (JS_IsCFunction(ctx, method, js_regexp_exec, 0)) {
+        JS_FreeValue(ctx, method);
+        val = js_regexp_exec_internal(ctx, this_val, argv[0], TRUE);
+    } else if (JS_IsFunction(ctx, method)) {
+        val = JS_CallFree(ctx, method, this_val, 1, argv);
+        if (!JS_IsException(val) && !JS_IsObject(val) && !JS_IsNull(val)) {
+            JS_FreeValue(ctx, val);
+            return JS_ThrowTypeError(ctx, "RegExp exec method must return an object or null");
+        }
+    } else {
+        JS_FreeValue(ctx, method);
+        val = js_regexp_exec_internal(ctx, this_val, argv[0], FALSE);
+    }
     if (JS_IsException(val))
         return JS_EXCEPTION;
     ret = !JS_IsNull(val);
