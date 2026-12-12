@@ -62648,14 +62648,17 @@ static force_inline int js_regexp_set_lastIndex(JSContext *ctx, JSValueConst thi
     return 0;
 }
 
-static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
-                              int argc, JSValueConst *argv)
+/* RegExpBuiltinExec. With test_only, the match returns JS_TRUE instead of
+   the result array, which nothing could observe being made. */
+static JSValue js_regexp_exec_internal(JSContext *ctx, JSValueConst this_val,
+                                       JSValueConst arg, BOOL test_only)
 {
     JSRegExp *re = js_get_regexp(ctx, this_val, TRUE);
     JSString *str;
     JSValue t, ret, str_val, obj, groups;
     JSValue indices, indices_groups;
     uint8_t *re_bytecode;
+    uint8_t *capture_buf[16];
     uint8_t **capture, *str_buf;
     int rc, capture_count, shift, i, re_flags, alloc_count;
     int64_t last_index;
@@ -62666,7 +62669,7 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
     if (!re)
         return JS_EXCEPTION;
 
-    str_val = JS_ToString(ctx, argv[0]);
+    str_val = JS_ToString(ctx, arg);
     if (JS_IsException(str_val))
         return JS_EXCEPTION;
 
@@ -62688,7 +62691,9 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
     }
     str = JS_VALUE_GET_STRING(str_val);
     alloc_count = lre_get_alloc_count(re_bytecode);
-    if (alloc_count > 0) {
+    if (alloc_count <= countof(capture_buf)) {
+        capture = capture_buf;
+    } else {
         capture = js_malloc(ctx, sizeof(capture[0]) * alloc_count);
         if (!capture)
             goto fail;
@@ -62723,6 +62728,10 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
             if (js_regexp_set_lastIndex(ctx, this_val,
                                         (capture[1] - str_buf) >> shift) < 0)
                 goto fail;
+        }
+        if (test_only) {
+            ret = JS_TRUE;
+            goto fail;
         }
         prop_flags = JS_PROP_C_W_E | JS_PROP_THROW;
         group_name_ptr = lre_get_groupnames(re_bytecode);
@@ -62861,8 +62870,15 @@ fail:
     JS_FreeValue(ctx, str_val);
     JS_FreeValue(ctx, groups);
     JS_FreeValue(ctx, obj);
-    js_free(ctx, capture);
+    if (capture != capture_buf)
+        js_free(ctx, capture);
     return ret;
+}
+
+static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
+                              int argc, JSValueConst *argv)
+{
+    return js_regexp_exec_internal(ctx, this_val, argv[0], FALSE);
 }
 
 /* XXX: add group names support */
@@ -62874,6 +62890,7 @@ static JSValue js_regexp_replace(JSContext *ctx, JSValueConst this_val, JSValueC
     JSValue str_val;
     uint8_t *re_bytecode;
     int ret;
+    uint8_t *capture_buf[16];
     uint8_t **capture, *str_buf;
     int capture_count, alloc_count, shift, re_flags;
     int next_src_pos, start, end;
@@ -62910,7 +62927,9 @@ static JSValue js_regexp_replace(JSContext *ctx, JSValueConst this_val, JSValueC
             goto fail;
     }
     alloc_count = lre_get_alloc_count(re_bytecode);
-    if (alloc_count > 0) {
+    if (alloc_count <= countof(capture_buf)) {
+        capture = capture_buf;
+    } else {
         capture = js_malloc(ctx, sizeof(capture[0]) * alloc_count);
         if (!capture)
             goto fail;
@@ -62970,11 +62989,13 @@ static JSValue js_regexp_replace(JSContext *ctx, JSValueConst this_val, JSValueC
     if (string_buffer_concat(b, str, next_src_pos, str->len))
         goto fail;
     JS_FreeValue(ctx, str_val);
-    js_free(ctx, capture);
+    if (capture != capture_buf)
+        js_free(ctx, capture);
     return string_buffer_end(b);
 fail:
     JS_FreeValue(ctx, str_val);
-    js_free(ctx, capture);
+    if (capture != capture_buf)
+        js_free(ctx, capture);
     string_buffer_free(b);
     return JS_EXCEPTION;
 }
@@ -63006,7 +63027,27 @@ static JSValue js_regexp_test(JSContext *ctx, JSValueConst this_val,
     JSValue val;
     BOOL ret;
 
-    val = JS_RegExpExec(ctx, this_val, argv[0]);
+    JSValue method;
+
+    if (!JS_IsObject(this_val))
+        return JS_ThrowTypeErrorNotAnObject(ctx);
+    /* the builtin exec need not make the result array test() drops */
+    method = JS_GetProperty(ctx, this_val, JS_ATOM_exec);
+    if (JS_IsException(method))
+        return JS_EXCEPTION;
+    if (JS_IsCFunction(ctx, method, js_regexp_exec, 0)) {
+        JS_FreeValue(ctx, method);
+        val = js_regexp_exec_internal(ctx, this_val, argv[0], TRUE);
+    } else if (JS_IsFunction(ctx, method)) {
+        val = JS_CallFree(ctx, method, this_val, 1, argv);
+        if (!JS_IsException(val) && !JS_IsObject(val) && !JS_IsNull(val)) {
+            JS_FreeValue(ctx, val);
+            return JS_ThrowTypeError(ctx, "RegExp exec method must return an object or null");
+        }
+    } else {
+        JS_FreeValue(ctx, method);
+        val = js_regexp_exec_internal(ctx, this_val, argv[0], FALSE);
+    }
     if (JS_IsException(val))
         return JS_EXCEPTION;
     ret = !JS_IsNull(val);
