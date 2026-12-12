@@ -52781,6 +52781,25 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
     if (JS_IsException(obj))
         return JS_EXCEPTION;
     p = JS_VALUE_GET_OBJ(obj);
+    if (kind == JS_ITERATOR_KIND_KEY && (!p->is_exotic || p->fast_array)) {
+        /* no code runs while the keys of an ordinary object or a fast
+           array are listed: they are all still there, and enumerable if
+           JS_GetOwnPropertyNamesInternal() says so */
+        JSValue *tab;
+        if (JS_GetOwnPropertyNamesInternal(ctx, &atoms, &len, p, flags))
+            goto exception;
+        r = js_allocate_fast_array(ctx, len);
+        if (JS_IsException(r))
+            goto exception;
+        tab = JS_VALUE_GET_OBJ(r)->u.array.u.values;
+        for(i = 0; i < len; i++) {
+            val = JS_AtomToValue(ctx, atoms[i].atom);
+            if (JS_IsException(val))
+                goto exception;
+            tab[i] = val;
+        }
+        goto done;
+    }
     if (JS_GetOwnPropertyNamesInternal(ctx, &atoms, &len, p, flags & ~JS_GPN_ENUM_ONLY))
         goto exception;
     r = JS_NewArray(ctx);
