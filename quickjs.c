@@ -22613,12 +22613,22 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 goto exception;
             BREAK;
         CASE(OP_push_empty_string):
-            *sp++ = JS_AtomToString(ctx, JS_ATOM_empty_string);
+            *sp++ = JS_DupValue(ctx, JS_MKPTR(JS_TAG_STRING, rt->atom_array[JS_ATOM_empty_string]));
             BREAK;
 #endif
         CASE(OP_push_atom_value):
-            *sp++ = JS_AtomToValue(ctx, get_u32(pc));
-            pc += 4;
+            {
+                JSAtom atom = get_u32(pc);
+                JSAtomStruct *pa;
+                pc += 4;
+                /* a string literal: the atom's string */
+                if (likely(!__JS_AtomIsTaggedInt(atom)) &&
+                    (pa = rt->atom_array[atom])->atom_type == JS_ATOM_TYPE_STRING) {
+                    *sp++ = JS_DupValue(ctx, JS_MKPTR(JS_TAG_STRING, pa));
+                } else {
+                    *sp++ = JS_AtomToValue(ctx, atom);
+                }
+            }
             BREAK;
         CASE(OP_undefined):
             *sp++ = JS_UNDEFINED;
@@ -25236,7 +25246,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 op1 = sp[-1];
                 atom = js_operator_typeof(ctx, op1);
                 JS_FreeValue(ctx, op1);
-                sp[-1] = JS_AtomToString(ctx, atom);
+                /* a predefined string atom */
+                sp[-1] = JS_DupValue(ctx, JS_MKPTR(JS_TAG_STRING, rt->atom_array[atom]));
             }
             BREAK;
         CASE(OP_delete):
