@@ -1848,6 +1848,11 @@ int JS_ReadSnapshot(JSRuntime *rt, const uint8_t *buf, size_t buf_len,
 /* Detach the base of the incremental snapshots (if any): the cells of
    the base can be garbage collected again. */
 void JS_DropSnapshotBase(JSRuntime *rt);
+/* Whether JS_ReadSnapshot() attaches the base it reads to the runtime (the
+   default, 1). A host that would drop it right after reading turns it off:
+   the runtime then never allocates the base's copy of its bodies and maps,
+   and keeps no holes where they were freed. */
+void JS_SetSnapshotKeepBase(JSRuntime *rt, int keep);
 /* free the arrays of 'res' (not the contexts and values it references) */
 void JS_FreeSnapshotResult(JSRuntime *rt, JSSnapshotResult *res);
 

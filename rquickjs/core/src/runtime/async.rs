@@ -215,6 +215,16 @@ impl AsyncRuntime {
         unsafe { qjs::JS_DropSnapshotBase(self.inner.lock().await.runtime.rt.as_ptr()) }
     }
 
+    /// Whether reading a base snapshot attaches it to the runtime (the default), so that it
+    /// can write deltas of it. Turned off, the runtime never holds the base's copy of its
+    /// bodies and maps: better than dropping it after the read, which leaves their memory
+    /// freed in the runtime's allocator.
+    pub async fn set_snapshot_keep_base(&self, keep: bool) {
+        unsafe {
+            qjs::JS_SetSnapshotKeepBase(self.inner.lock().await.runtime.rt.as_ptr(), keep as _)
+        }
+    }
+
     /// Sets how TypeScript code compiled from now on compiles decorators (default
     /// [`Decorators::Standard`]).
     pub async fn set_decorators(&self, decorators: Decorators) {

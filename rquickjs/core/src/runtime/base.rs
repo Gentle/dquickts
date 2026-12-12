@@ -168,6 +168,14 @@ impl Runtime {
         unsafe { qjs::JS_DropSnapshotBase(self.inner.lock().rt.as_ptr()) }
     }
 
+    /// Whether reading a base snapshot attaches it to the runtime (the default), so that it
+    /// can write deltas of it. Turned off, the runtime never holds the base's copy of its
+    /// bodies and maps: better than dropping it after the read, which leaves their memory
+    /// freed in the runtime's allocator.
+    pub fn set_snapshot_keep_base(&self, keep: bool) {
+        unsafe { qjs::JS_SetSnapshotKeepBase(self.inner.lock().rt.as_ptr(), keep as _) }
+    }
+
     /// Set the module loader
     #[cfg(feature = "loader")]
     #[cfg_attr(feature = "doc-cfg", doc(cfg(feature = "loader")))]
