@@ -1056,6 +1056,48 @@ function test_regexp_char_set_search()
     assert(/b/y.exec("ab"), null);
 }
 
+function test_regexp_possessive_ranges()
+{
+    var re, a;
+    /* a loop over a range the continuation cannot match */
+    assert(/^[_$a-zA-Z][_$a-zA-Z0-9]*$/.test("data_1"), true);
+    assert(/^[_$a-zA-Z][_$a-zA-Z0-9]*$/.test("a-b"), false);
+    assert(/^[_$a-zA-Z][_$a-zA-Z0-9]*$/.test("1a"), false);
+    assert(/^[0-9a-z]+$/.test(""), false);
+    assert(/[0-9]+\./.exec("ab12.3")[0], "12.");
+    assert(/[0-9]+\./.exec("12"), null);
+    assert(/[a-c]+[x-z]/.exec("aabbcz")[0], "aabbcz");
+    assert(/x[^"]*"/.exec('xab"c"')[0], 'xab"');
+    assert(/[a-z]+$/m.exec("ab1\ncd")[0], "cd");
+    /* a continuation which can match the range still backtracks */
+    assert(/a[bc]*c/.exec("abcbcb")[0], "abcbc");
+    assert(/[a-c]+[c-e]/.exec("abce")[0], "abce");
+    assert(/[a-z]*[a-z0-9]/.exec("abc")[0], "abc");
+    /* two-byte and unicode strings */
+    assert(/^[a-z\u00e9]+$/.test("caf\u00e9"), true);
+    assert(/[\u{1F600}-\u{1F64F}]+$/u.exec("a\u{1F600}\u{1F601}")[0], "\u{1F600}\u{1F601}");
+    assert(/[^a]*$/u.exec("ba\u{1F600}")[0], "\u{1F600}");
+    /* an anchored pattern matches only at the start */
+    assert(/^ab/.test("xab"), false);
+    re = /^ab/g; re.lastIndex = 2;
+    assert(re.test("abab"), false); assert(re.lastIndex, 0);
+    assert("abab".replace(/^ab/g, "-"), "-ab");
+    assert(/^a|b/.exec("xb")[0], "b");
+    assert(/^a/m.exec("x\na").index, 2);
+    /* test() without the result array, and with an exec of its own */
+    re = /a/g;
+    assert(re.test("aa"), true); assert(re.lastIndex, 1);
+    assert(re.test("aa"), true); assert(re.lastIndex, 2);
+    assert(re.test("aa"), false); assert(re.lastIndex, 0);
+    re = /a/; re.exec = function () { return {}; };
+    assert(re.test("zzz"), true);
+    re = /a/; re.exec = function () { return 1; };
+    assert_throws(TypeError, function () { re.test("a"); });
+    assert_throws(TypeError, function () { RegExp.prototype.test.call({}, "a"); });
+    a = /(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)/.exec("abcdefghij");
+    assert(a.length, 11); assert(a[10], "j");
+}
+
 function test_regexp()
 {
     var a, str;
@@ -2023,6 +2065,7 @@ test_regexp();
 test_bitwise_float_operands();
 test_native_calls();
 test_regexp_char_set_search();
+test_regexp_possessive_ranges();
 test_symbol();
 test_map();
 test_weak_map();
