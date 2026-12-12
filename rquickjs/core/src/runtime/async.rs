@@ -137,6 +137,33 @@ impl AsyncRuntime {
         })
     }
 
+    /// A runtime only fit to receive a heap image, see [`RawRuntime::new_image_shell`].
+    #[cfg(feature = "image")]
+    #[allow(clippy::arc_with_non_send_sync)]
+    pub(crate) fn new_image_shell<A>(allocator: A) -> Result<Self>
+    where
+        A: Allocator + 'static,
+    {
+        let opaque = Opaque::with_spawner();
+
+        #[cfg(feature = "parallel")]
+        let (pending_free, pending_free_recv) = mpsc::channel();
+        let runtime = unsafe {
+            RawRuntime::new_image_shell(
+                opaque,
+                allocator,
+                #[cfg(feature = "parallel")]
+                pending_free_recv,
+            )
+        }?;
+
+        Ok(Self {
+            inner: Arc::new(Mutex::new(InnerRuntime { runtime })),
+            #[cfg(feature = "parallel")]
+            pending_free,
+        })
+    }
+
     /// Get weak ref to runtime
     pub fn weak(&self) -> AsyncWeakRuntime {
         AsyncWeakRuntime {

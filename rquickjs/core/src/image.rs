@@ -681,7 +681,8 @@ impl HeapImage {
             return Err(image_err("the region is not of the image's size"));
         }
         let base = region.base();
-        let runtime = AsyncRuntime::new_with_alloc(region)?;
+        // the copy replaces the runtime but for its host fields
+        let runtime = AsyncRuntime::new_image_shell(region)?;
         let lock = runtime.inner.lock().await;
         let rt = lock.runtime.rt.as_ptr();
         if rt as usize - base != self.rt {

@@ -1888,6 +1888,9 @@ void JS_SaveRuntimeHostFields(JSRuntime *rt, JSRuntimeHostFields *fields);
 /* set the host fields of 'rt', whose memory was replaced by an image,
    to saved ones */
 void JS_LoadRuntimeHostFields(JSRuntime *rt, const JSRuntimeHostFields *fields);
+/* a runtime only fit to receive an image (see JS_NewRuntimeShell() in
+   quickjs.c): the atoms, classes and shapes are left out */
+JSRuntime *JS_NewRuntimeShell(const JSMallocFunctions *mf, void *opaque);
 /* The addresses of the words of 'rt' and of its contexts which hold host
    fields (and the time origins and Math.random() states), which differ between two runtimes that
    are otherwise alike. Return their number (at most 'max' are stored). */

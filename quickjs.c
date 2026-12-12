@@ -2493,6 +2493,40 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     return NULL;
 }
 
+/* A runtime whose memory a heap image is about to replace: allocated where
+   JS_NewRuntime2() would put it, with what a host sets before the copy
+   (its host fields, see JS_SaveRuntimeHostFields()), but without the
+   atoms, classes and shapes the image replaces. Until the copy, only host
+   fields may be set; JS_FreeRuntime() leaves its memory to the
+   allocator's region. */
+JSRuntime *JS_NewRuntimeShell(const JSMallocFunctions *mf, void *opaque)
+{
+    JSRuntime *rt;
+    JSMallocState ms;
+
+    memset(&ms, 0, sizeof(ms));
+    ms.opaque = opaque;
+    ms.malloc_limit = -1;
+
+    rt = mf->js_calloc(&ms, 1, sizeof(JSRuntime));
+    if (!rt)
+        return NULL;
+    rt->resume_value = JS_UNDEFINED;
+    rt->malloc_ctx.mf = *mf;
+    rt->malloc_ctx.malloc_state = ms;
+    init_list_head(&rt->context_list);
+    init_list_head(&rt->gc_obj_list);
+    init_list_head(&rt->gc_zero_ref_count_list);
+    init_list_head(&rt->weakref_list);
+    init_list_head(&rt->job_list);
+    rt->async_context = JS_UNDEFINED;
+    rt->current_exception = JS_UNINITIALIZED;
+    rt->stack_size = JS_DEFAULT_STACK_SIZE;
+    JS_UpdateStackTop(rt);
+    rt->abandoned = TRUE;
+    return rt;
+}
+
 void *JS_GetRuntimeOpaque(JSRuntime *rt)
 {
     return rt->user_opaque;
