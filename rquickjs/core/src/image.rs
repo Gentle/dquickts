@@ -1104,11 +1104,13 @@ mod test {
         }
     }
 
-    /// The source code of functions read from bytecode is the process's (see [`runtime`]): an
-    /// image holds a pointer to it, not a copy, and the copies' functions still print it.
+    /// The source code, line tables and bytecode of functions read from bytecode are the
+    /// process's (see [`runtime`]): an image holds pointers to them, not copies, and the
+    /// copies' functions still run and print their source.
     #[tokio::test(flavor = "current_thread")]
     async fn copies_share_the_source_code_read_from_bytecode() {
-        let big = alloc::format!("/* {} */", "x".repeat(256 << 10));
+        // 300 KB of source, as much bytecode and a line table for it
+        let big = "a = a + 0;\n".repeat(30000);
         let image_of = async |filler: &str, slots: [usize; 2]| {
             let source = alloc::format!(
                 "export function f(a) {{ {filler} return function g(b) {{ return a + b; }}; }}\n"

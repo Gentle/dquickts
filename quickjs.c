@@ -854,7 +854,10 @@ typedef struct JSFunctionBytecode {
     uint8_t read_only_bytecode : 1;
     uint8_t is_direct_or_indirect_eval : 1; /* used by JS_GetScriptOrModuleName() */
     uint8_t shared_source : 1; /* debug.source is the interner's, not freed */
-    /* XXX: 9 bits available */
+    uint8_t shared_pc2line : 1; /* debug.pc2line_buf is the interner's, not freed */
+    uint8_t shared_bytecode : 1; /* byte_code_buf is the interner's, not freed */
+    uint8_t own_bytecode : 1; /* byte_code_buf is allocated on its own */
+    /* XXX: 6 bits available */
     uint8_t *byte_code_buf; /* (self pointer) */
     int byte_code_len;
     JSAtom func_name;
@@ -8626,7 +8629,7 @@ static void compute_bytecode_size(JSFunctionBytecode *b, JSMemoryUsage_helper *h
     if (b->closure_var) {
         js_func_size += b->closure_var_count * sizeof(*b->closure_var);
     }
-    if (!b->read_only_bytecode && b->byte_code_buf) {
+    if (!b->read_only_bytecode && !b->shared_bytecode && b->byte_code_buf) {
         hp->js_func_code_size += b->byte_code_len;
     }
     if (b->has_debug) {
@@ -8635,7 +8638,7 @@ static void compute_bytecode_size(JSFunctionBytecode *b, JSMemoryUsage_helper *h
             memory_used_count++;
             js_func_size += b->debug.source_len + 1;
         }
-        if (b->debug.pc2line_len) {
+        if (b->debug.pc2line_len && !b->shared_pc2line) {
             memory_used_count++;
             hp->js_func_pc2line_count += 1;
             hp->js_func_pc2line_size += b->debug.pc2line_len;
@@ -48169,6 +48172,8 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
 #endif
     if (b->byte_code_buf)
         free_bytecode_atoms(rt, b->byte_code_buf, b->byte_code_len, TRUE);
+    if (b->own_bytecode)
+        js_free_rt(rt, b->byte_code_buf);
 
     if (b->vardefs) {
         for(i = 0; i < b->arg_count + b->var_count; i++) {
@@ -48188,7 +48193,8 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     JS_FreeAtomRT(rt, b->func_name);
     if (b->has_debug) {
         JS_FreeAtomRT(rt, b->debug.filename);
-        js_free_rt(rt, b->debug.pc2line_buf);
+        if (!b->shared_pc2line)
+            js_free_rt(rt, b->debug.pc2line_buf);
         if (!b->shared_source)
             js_free_rt(rt, b->debug.source);
     }
@@ -50867,6 +50873,17 @@ static int JS_ReadFunctionBytecode(BCReaderState *s, JSFunctionBytecode *b,
             return bc_read_error_end(s);
         bc_buf = (uint8_t *)s->ptr;
         s->ptr += bc_len;
+    } else if (!b->byte_code_buf) {
+        /* for the interner (see js_alloc_function_bytecode()): read aside,
+           where the atoms are converted */
+        bc_buf = js_malloc(s->ctx, max_int(bc_len, 1));
+        if (!bc_buf)
+            return -1;
+        if (bc_get_buf(s, bc_buf, bc_len)) {
+            js_free(s->ctx, bc_buf);
+            return -1;
+        }
+        b->own_bytecode = TRUE;
     } else {
         bc_buf = b->byte_code_buf;
         if (bc_get_buf(s, bc_buf, bc_len))
@@ -50909,6 +50926,19 @@ static int JS_ReadFunctionBytecode(BCReaderState *s, JSFunctionBytecode *b,
             break;
         }
         pos += len;
+    }
+    if (b->own_bytecode) {
+        /* the atoms converted: the interner's bytes in place of ours */
+        JSRuntime *rt = s->ctx->rt;
+        const uint8_t *shared;
+        shared = (const uint8_t *)rt->source_interner(rt->source_interner_opaque,
+                                                      (const char *)bc_buf, bc_len);
+        if (shared) {
+            js_free_rt(rt, bc_buf);
+            b->byte_code_buf = (uint8_t *)shared;
+            b->own_bytecode = FALSE;
+            b->shared_bytecode = TRUE;
+        }
     }
     return 0;
 }
@@ -51061,7 +51091,9 @@ static JSFunctionBytecode *js_alloc_function_bytecode(JSContext *ctx,
     closure_var_offset = function_size;
     function_size += (uint64_t)bc->closure_var_count * sizeof(*bc->closure_var);
     byte_code_offset = function_size;
-    if (!bc->read_only_bytecode) {
+    /* with an interner, the bytecode is read aside and interned (see
+       JS_ReadFunctionBytecode()) */
+    if (!bc->read_only_bytecode && !ctx->rt->source_interner) {
         function_size += bc->byte_code_len;
     }
 
@@ -51084,7 +51116,7 @@ static JSFunctionBytecode *js_alloc_function_bytecode(JSContext *ctx,
     if (b->cpool_count != 0) {
         b->cpool = (void *)((uint8_t*)b + cpool_offset);
     }
-    if (!b->read_only_bytecode) {
+    if (!b->read_only_bytecode && !ctx->rt->source_interner) {
         b->byte_code_buf = (uint8_t*)b + byte_code_offset;
     }
 
@@ -51186,11 +51218,28 @@ static int JS_ReadFunctionBody(BCReaderState *s, JSFunctionBytecode *b,
         if (bc_get_leb128_int(s, &b->debug.pc2line_len))
             goto fail;
         if (b->debug.pc2line_len) {
-            b->debug.pc2line_buf = js_mallocz(ctx, b->debug.pc2line_len);
-            if (!b->debug.pc2line_buf)
-                goto fail;
-            if (bc_get_buf(s, b->debug.pc2line_buf, b->debug.pc2line_len))
-                goto fail;
+            JSRuntime *rt = ctx->rt;
+            if (rt->source_interner) {
+                /* like the source code below */
+                if (s->buf_end - s->ptr < b->debug.pc2line_len) {
+                    bc_read_error_end(s);
+                    goto fail;
+                }
+                b->debug.pc2line_buf = (uint8_t *)rt->source_interner(rt->source_interner_opaque,
+                                                                     (const char *)s->ptr,
+                                                                     b->debug.pc2line_len);
+                if (b->debug.pc2line_buf) {
+                    b->shared_pc2line = TRUE;
+                    s->ptr += b->debug.pc2line_len;
+                }
+            }
+            if (!b->shared_pc2line) {
+                b->debug.pc2line_buf = js_mallocz(ctx, b->debug.pc2line_len);
+                if (!b->debug.pc2line_buf)
+                    goto fail;
+                if (bc_get_buf(s, b->debug.pc2line_buf, b->debug.pc2line_len))
+                    goto fail;
+            }
         }
         if (bc_get_leb128_int(s, &b->debug.source_len))
             goto fail;
