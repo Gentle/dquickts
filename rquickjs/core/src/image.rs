@@ -12,7 +12,7 @@
 //! their high 32 bits, and the engine hashes pointers by their low 32 bits: hash tables keep
 //! their layout from copy to copy.
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{ffi::CStr, mem, ptr, ptr::NonNull};
 
 use crate::{
@@ -160,7 +160,9 @@ impl Region {
     }
 
     fn class_of(size: usize) -> usize {
-        size.max(1 << MIN_CLASS).next_power_of_two().trailing_zeros() as usize
+        size.max(1 << MIN_CLASS)
+            .next_power_of_two()
+            .trailing_zeros() as usize
     }
 
     /// The bytes a block of `class` takes, its header included.
@@ -261,34 +263,117 @@ pub fn runtime(region: Region) -> Result<AsyncRuntime> {
     let lock = rt.inner.try_lock().expect("a new runtime is not locked");
     unsafe {
         qjs::JS_SetScrubFreed(lock.runtime.rt.as_ptr(), 1);
-        qjs::JS_SetSourceInterner(lock.runtime.rt.as_ptr(), Some(intern_source), ptr::null_mut());
+        let sources = lock.runtime.get_opaque().sources();
+        qjs::JS_SetSourceInterner(
+            lock.runtime.rt.as_ptr(),
+            Some(intern_source),
+            sources.cast(),
+        );
     }
     drop(lock);
     Ok(rt)
 }
 
-/// The source code of the functions that runtimes for images read from snapshots or bytecode
-/// (see [`runtime`]): one copy of each distinct source for the whole process, kept as long as
-/// it runs. Both runtimes of a capture point to the same bytes, which the image then holds as
-/// they are: its copies share them instead of each carrying a copy in its region.
-static SOURCES: std::sync::Mutex<Option<std::collections::HashSet<Box<[u8]>>>> =
-    std::sync::Mutex::new(None);
+/// The source code of a function, read by a runtime for images (see [`runtime`]): one per
+/// distinct source in the process while anything holds it, so that both runtimes of a capture
+/// point to the same bytes and the image holds that pointer, not a copy. The runtimes which
+/// read it, the images captured from them and their copies hold it; the last of them to go
+/// frees it.
+pub(crate) struct Source {
+    bytes: Box<[u8]>,
+    hash: u64,
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        // under the lock that `intern_source` finds sources with: once the count is zero no
+        // one gets this source any more, and an intern racing this drop makes a new one
+        let me: *const Source = self;
+        let mut sources = SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = sources.as_mut() else { return };
+        if let Some(bucket) = map.get_mut(&self.hash) {
+            bucket.retain(|w| !core::ptr::eq(w.as_ptr(), me));
+            if bucket.is_empty() {
+                map.remove(&self.hash);
+            }
+        }
+    }
+}
+
+/// What a runtime holds of the function sources (see [`Source`]).
+#[derive(Default)]
+pub(crate) struct RuntimeSources {
+    /// Read by the runtime, while its interner is on.
+    read: Vec<Arc<Source>>,
+    /// Those of the image the runtime is a copy of.
+    image: Option<Arc<[Arc<Source>]>>,
+}
+
+/// The sources alive in the process, by the hash of their bytes.
+static SOURCES: std::sync::Mutex<
+    Option<std::collections::HashMap<u64, Vec<std::sync::Weak<Source>>>>,
+> = std::sync::Mutex::new(None);
+
+/// Whether a source with these bytes is alive in the process.
+#[cfg(test)]
+fn source_alive(bytes: &[u8]) -> bool {
+    let sources = SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    sources.as_ref().is_some_and(|map| {
+        map.values()
+            .flatten()
+            .filter_map(std::sync::Weak::upgrade)
+            .any(|s| *s.bytes == *bytes)
+    })
+}
+
+/// The number of distinct function sources alive in the process.
+pub fn shared_sources() -> usize {
+    let sources = SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    sources
+        .as_ref()
+        .map_or(0, |map| map.values().map(Vec::len).sum())
+}
 
 unsafe extern "C" fn intern_source(
-    _opaque: *mut core::ffi::c_void,
+    opaque: *mut core::ffi::c_void,
     source: *const core::ffi::c_char,
     len: usize,
 ) -> *const core::ffi::c_char {
+    use core::hash::{BuildHasher, Hasher};
     let bytes = unsafe { core::slice::from_raw_parts(source.cast::<u8>(), len) };
-    let mut sources = SOURCES.lock().unwrap_or_else(|e| e.into_inner());
-    let sources = sources.get_or_insert_with(Default::default);
-    if let Some(kept) = sources.get(bytes) {
-        return kept.as_ptr().cast();
-    }
-    let kept: Box<[u8]> = bytes.into();
-    // the bytes of a box stay where they are when the set grows
-    let at = kept.as_ptr().cast();
-    sources.insert(kept);
+    let hash = {
+        let mut h =
+            std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default()
+                .build_hasher();
+        h.write(bytes);
+        h.finish()
+    };
+    let shared = {
+        let mut sources = SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+        let bucket = sources
+            .get_or_insert_with(Default::default)
+            .entry(hash)
+            .or_default();
+        match bucket
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .find(|s| *s.bytes == *bytes)
+        {
+            Some(found) => found,
+            None => {
+                let made = Arc::new(Source {
+                    bytes: bytes.into(),
+                    hash,
+                });
+                bucket.push(Arc::downgrade(&made));
+                made
+            }
+        }
+    };
+    // the bytes of a box stay where they are as long as the source lives
+    let at = shared.bytes.as_ptr().cast();
+    // the runtime's (see `runtime`), whose lock the reader holds
+    unsafe { (*opaque.cast::<RuntimeSources>()).read.push(shared) };
     at
 }
 
@@ -425,6 +510,8 @@ pub struct HeapImage {
     static_atoms: crate::runtime::opaque::StaticAtoms,
     snapshot_natives: Option<(ImageValue, SnapshotHost)>,
     decorators: crate::runtime::Decorators,
+    /// The function sources the copies point to (see [`Source`]).
+    sources: Arc<[Arc<Source>]>,
 }
 
 // SAFETY: an image holds bytes, offsets and a snapshot host (`Send + Sync`); the raw
@@ -511,8 +598,17 @@ impl HeapImage {
     pub async fn capture(a: ImageSource<'_>, b: ImageSource<'_>) -> Result<HeapImage> {
         let lock_a = a.runtime.inner.lock().await;
         let lock_b = b.runtime.inner.lock().await;
-        // what the copies read later (bytecode, snapshots) they copy, as runtimes do by default:
-        // the process keeps the sources interned for good
+        // the sources the image's functions point to: those `a` read, and those of the image `a`
+        // is a copy of (`b` has the same, as it went through the same steps)
+        let sources: Arc<[Arc<Source>]> = unsafe {
+            let held = &*lock_a.runtime.get_opaque().sources();
+            let mut all: Vec<Arc<Source>> = held.read.to_vec();
+            all.extend(held.image.iter().flat_map(|i| i.iter().cloned()));
+            all.sort_unstable_by_key(|s| Arc::as_ptr(s) as usize);
+            all.dedup_by(|x, y| Arc::ptr_eq(x, y));
+            all.into()
+        };
+        // what the copies read later (bytecode, snapshots) they copy, as runtimes do by default
         unsafe {
             qjs::JS_SetSourceInterner(lock_a.runtime.rt.as_ptr(), None, ptr::null_mut());
             qjs::JS_SetSourceInterner(lock_b.runtime.rt.as_ptr(), None, ptr::null_mut());
@@ -653,6 +749,7 @@ impl HeapImage {
             static_atoms,
             snapshot_natives,
             decorators,
+            sources,
         })
     }
 
@@ -791,6 +888,8 @@ impl HeapImage {
                     .map(|(o, host)| (object(o), host.clone())),
                 decorators: self.decorators,
             });
+            // the bytes its functions' sources point to, as long as the copy lives
+            (*opaque.sources()).image = Some(self.sources.clone());
             let roots = self
                 .roots
                 .iter()
@@ -907,7 +1006,13 @@ mod test {
 
         let region = Region::reserve(142, SIZE).unwrap();
         // a region used before: stale bytes everywhere past its allocator's state
-        unsafe { ptr::write_bytes((region.base() + START) as *mut u8, 0xa5, image.len() - START) };
+        unsafe {
+            ptr::write_bytes(
+                (region.base() + START) as *mut u8,
+                0xa5,
+                image.len() - START,
+            )
+        };
         let copy = image.instantiate(region).await.unwrap();
         let ctx = copy.contexts.into_iter().next().unwrap();
         let root = copy.roots.into_iter().next().unwrap();
@@ -955,8 +1060,16 @@ mod test {
         let (rt_a, ctx_a) = boot(150).await;
         let (rt_b, ctx_b) = boot(151).await;
         let image = HeapImage::capture(
-            ImageSource { runtime: &rt_a, contexts: core::slice::from_ref(&ctx_a), roots: &[] },
-            ImageSource { runtime: &rt_b, contexts: core::slice::from_ref(&ctx_b), roots: &[] },
+            ImageSource {
+                runtime: &rt_a,
+                contexts: core::slice::from_ref(&ctx_a),
+                roots: &[],
+            },
+            ImageSource {
+                runtime: &rt_b,
+                contexts: core::slice::from_ref(&ctx_b),
+                roots: &[],
+            },
         )
         .await
         .unwrap();
@@ -991,11 +1104,13 @@ mod test {
         }
     }
 
-    /// The source code of functions read from bytecode is the process's (see [`runtime`]): an
-    /// image holds a pointer to it, not a copy, and the copies' functions still print it.
+    /// The source code, line tables and bytecode of functions read from bytecode are the
+    /// process's (see [`runtime`]): an image holds pointers to them, not copies, and the
+    /// copies' functions still run and print their source.
     #[tokio::test(flavor = "current_thread")]
     async fn copies_share_the_source_code_read_from_bytecode() {
-        let big = alloc::format!("/* {} */", "x".repeat(256 << 10));
+        // 300 KB of source, as much bytecode and a line table for it
+        let big = "a = a + 0;\n".repeat(30000);
         let image_of = async |filler: &str, slots: [usize; 2]| {
             let source = alloc::format!(
                 "export function f(a) {{ {filler} return function g(b) {{ return a + b; }}; }}\n"
@@ -1016,8 +1131,10 @@ mod test {
                 let rt = runtime(Region::reserve(slot, SIZE).unwrap()).unwrap();
                 let ctx = AsyncContext::full(&rt).await.unwrap();
                 ctx.async_with(async |ctx| {
-                    let (module, promise) =
-                        unsafe { crate::Module::load(ctx.clone(), bytes) }.unwrap().eval().unwrap();
+                    let (module, promise) = unsafe { crate::Module::load(ctx.clone(), bytes) }
+                        .unwrap()
+                        .eval()
+                        .unwrap();
                     promise.finish::<()>().unwrap();
                     let f: crate::Function = module.get("f").unwrap();
                     ctx.globals().set("f", f).unwrap();
@@ -1029,8 +1146,16 @@ mod test {
             let (rt_a, ctx_a) = boot(slots[0]).await;
             let (rt_b, ctx_b) = boot(slots[1]).await;
             let image = HeapImage::capture(
-                ImageSource { runtime: &rt_a, contexts: core::slice::from_ref(&ctx_a), roots: &[] },
-                ImageSource { runtime: &rt_b, contexts: core::slice::from_ref(&ctx_b), roots: &[] },
+                ImageSource {
+                    runtime: &rt_a,
+                    contexts: core::slice::from_ref(&ctx_a),
+                    roots: &[],
+                },
+                ImageSource {
+                    runtime: &rt_b,
+                    contexts: core::slice::from_ref(&ctx_b),
+                    roots: &[],
+                },
             )
             .await
             .unwrap();
@@ -1046,7 +1171,10 @@ mod test {
             small.copied()
         );
         for slot in [164, 165] {
-            let copy = image.instantiate(Region::reserve(slot, SIZE).unwrap()).await.unwrap();
+            let copy = image
+                .instantiate(Region::reserve(slot, SIZE).unwrap())
+                .await
+                .unwrap();
             let ctx = copy.contexts.into_iter().next().unwrap();
             let (printed, inner, sum) = ctx
                 .async_with(async |ctx| {
@@ -1065,6 +1193,156 @@ mod test {
             assert_eq!(inner, "function g(b) { return a + b; }");
             assert_eq!(sum, 3);
             copy.runtime.run_gc().await;
+        }
+    }
+
+    /// Bytecode of a module exporting `f`, whose source holds `marker`, read in place by the
+    /// runtimes (`JS_READ_OBJ_ROM_DATA`): leaked, so that it outlives them.
+    fn module_bytes(marker: &str) -> (&'static [u8], alloc::string::String) {
+        let source = alloc::format!("export function f(a) {{ /* {marker} */ return a * 2; }}\n");
+        let rt = crate::Runtime::new().unwrap();
+        let ctx = crate::Context::full(&rt).unwrap();
+        let bytes = ctx.with(|ctx| {
+            crate::Module::declare(ctx, "marked.js", source.clone())
+                .unwrap()
+                .write(crate::module::WriteOptions::default())
+                .unwrap()
+        });
+        let f = source.trim_end().trim_start_matches("export ").into();
+        (Box::leak(bytes.into_boxed_slice()), f)
+    }
+
+    async fn loaded(
+        slot: usize,
+        bytes: &'static [u8],
+        extra: &str,
+    ) -> (AsyncRuntime, AsyncContext) {
+        let rt = runtime(Region::reserve(slot, SIZE).unwrap()).unwrap();
+        let ctx = AsyncContext::full(&rt).await.unwrap();
+        ctx.async_with(async |ctx| {
+            let (module, promise) = unsafe { crate::Module::load(ctx.clone(), bytes) }
+                .unwrap()
+                .eval()
+                .unwrap();
+            promise.finish::<()>().unwrap();
+            let f: crate::Function = module.get("f").unwrap();
+            ctx.globals().set("f", f).unwrap();
+            ctx.eval::<(), _>(extra).unwrap();
+        })
+        .await;
+        rt.run_gc().await;
+        (rt, ctx)
+    }
+
+    /// A capture which fails leaves the sources to its runtimes, which free them.
+    #[tokio::test(flavor = "current_thread")]
+    async fn sources_go_with_the_runtimes_of_a_failed_capture() {
+        let (bytes, f) = module_bytes("failed capture");
+        let (rt_a, ctx_a) = loaded(170, bytes, "").await;
+        let (rt_b, ctx_b) = loaded(171, bytes, "globalThis.different = [1, 2, 3];").await;
+        assert!(source_alive(f.as_bytes()));
+        let image = HeapImage::capture(
+            ImageSource {
+                runtime: &rt_a,
+                contexts: core::slice::from_ref(&ctx_a),
+                roots: &[],
+            },
+            ImageSource {
+                runtime: &rt_b,
+                contexts: core::slice::from_ref(&ctx_b),
+                roots: &[],
+            },
+        )
+        .await;
+        assert!(image.is_err());
+        drop(image);
+        drop((ctx_a, rt_a));
+        assert!(
+            source_alive(f.as_bytes()),
+            "the other runtime still holds it"
+        );
+        drop((ctx_b, rt_b));
+        assert!(!source_alive(f.as_bytes()));
+    }
+
+    /// The copies of an image hold its sources: they outlive it, and the last of them frees
+    /// them.
+    #[tokio::test(flavor = "current_thread")]
+    async fn copies_hold_the_sources_of_their_image() {
+        let (bytes, f) = module_bytes("copies outlive the image");
+        let (rt_a, ctx_a) = loaded(172, bytes, "").await;
+        let (rt_b, ctx_b) = loaded(173, bytes, "").await;
+        let image = HeapImage::capture(
+            ImageSource {
+                runtime: &rt_a,
+                contexts: core::slice::from_ref(&ctx_a),
+                roots: &[],
+            },
+            ImageSource {
+                runtime: &rt_b,
+                contexts: core::slice::from_ref(&ctx_b),
+                roots: &[],
+            },
+        )
+        .await
+        .unwrap();
+        drop((ctx_a, ctx_b, rt_a, rt_b));
+        let mut copies = Vec::new();
+        for slot in [174, 175] {
+            copies.push(
+                image
+                    .instantiate(Region::reserve(slot, SIZE).unwrap())
+                    .await
+                    .unwrap(),
+            );
+        }
+        drop(image);
+        assert!(source_alive(f.as_bytes()));
+        for copy in copies.drain(..) {
+            let ctx = copy.contexts.into_iter().next().unwrap();
+            let printed: alloc::string::String = ctx
+                .async_with(async |ctx| ctx.eval("f.toString()").catch(&ctx).unwrap())
+                .await;
+            assert_eq!(printed, f);
+            drop(ctx);
+            drop(copy.runtime);
+        }
+        assert!(!source_alive(f.as_bytes()));
+    }
+
+    /// Threads interning the same sources while others drop theirs always get bytes that are
+    /// alive and hold the source.
+    #[test]
+    fn interning_races_the_drops() {
+        let texts: Vec<alloc::string::String> = (0..8)
+            .map(|i| alloc::format!("function race{i}() {{ return {i}; }}"))
+            .collect();
+        std::thread::scope(|scope| {
+            for t in 0..8 {
+                let texts = &texts;
+                scope.spawn(move || {
+                    let mut held = RuntimeSources::default();
+                    for round in 0..2000 {
+                        let text = &texts[(t + round) % texts.len()];
+                        let at = unsafe {
+                            intern_source(
+                                (&mut held as *mut RuntimeSources).cast(),
+                                text.as_ptr().cast(),
+                                text.len(),
+                            )
+                        };
+                        let got =
+                            unsafe { core::slice::from_raw_parts(at.cast::<u8>(), text.len()) };
+                        assert_eq!(got, text.as_bytes());
+                        if round % 3 == 0 {
+                            held.read.clear();
+                        }
+                    }
+                });
+            }
+        });
+        for text in &texts {
+            assert!(!source_alive(text.as_bytes()));
         }
     }
 
