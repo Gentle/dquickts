@@ -1991,6 +1991,20 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn JS_GetStripInfo(rt: *mut JSRuntime) -> ::core::ffi::c_int;
 }
+pub type JSSourceInterner = ::core::option::Option<
+    unsafe extern "C" fn(
+        opaque: *mut ::core::ffi::c_void,
+        source: *const ::core::ffi::c_char,
+        len: usize,
+    ) -> *const ::core::ffi::c_char,
+>;
+unsafe extern "C" {
+    pub fn JS_SetSourceInterner(
+        rt: *mut JSRuntime,
+        intern: JSSourceInterner,
+        opaque: *mut ::core::ffi::c_void,
+    );
+}
 unsafe extern "C" {
     pub fn JS_SetIsHTMLDDA(ctx: *mut JSContext, obj: JSValue);
 }

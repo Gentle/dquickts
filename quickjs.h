@@ -1510,6 +1510,15 @@ void JS_SetCanBlock(JSRuntime *rt, JS_BOOL can_block);
 #define JS_STRIP_DEBUG  (1 << 1) /* strip all debug info including source code */
 void JS_SetStripInfo(JSRuntime *rt, int flags);
 int JS_GetStripInfo(JSRuntime *rt);
+/* Where JS_ReadObject() and JS_ReadSnapshot() put the source code of the
+   functions they read (Function.prototype.toString()): by default a copy
+   in the runtime's memory. With an interner, the bytes 'intern' returns
+   for them (NULL: a copy after all), which the runtime neither changes nor
+   frees: they must stay valid as long as a runtime holding them, or a
+   heap image copy of one, lives. An interner returning the same bytes for
+   the same source shares them between runtimes. NULL: copy again. */
+typedef const char *JSSourceInterner(void *opaque, const char *source, size_t len);
+void JS_SetSourceInterner(JSRuntime *rt, JSSourceInterner *intern, void *opaque);
 
 /* set the [IsHTMLDDA] internal slot */
 void JS_SetIsHTMLDDA(JSContext *ctx, JSValueConst obj);
