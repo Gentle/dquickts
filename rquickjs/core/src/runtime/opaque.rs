@@ -156,6 +156,12 @@ pub(crate) struct Opaque<'js> {
     #[cfg(feature = "image")]
     class_instances: Cell<usize>,
 
+    /// The function sources this runtime read through the interner (see
+    /// [`crate::image::runtime`]), and those of the image it is a copy of: the bytes its
+    /// functions point to, kept as long as it lives.
+    #[cfg(feature = "image")]
+    sources: UnsafeCell<crate::image::RuntimeSources>,
+
     #[cfg(feature = "futures")]
     spawner: Option<UnsafeCell<Spawner>>,
 
@@ -193,6 +199,9 @@ impl<'js> Opaque<'js> {
 
             #[cfg(feature = "image")]
             class_instances: Cell::new(0),
+
+            #[cfg(feature = "image")]
+            sources: UnsafeCell::new(Default::default()),
 
             _marker: PhantomData,
 
@@ -262,6 +271,12 @@ impl<'js> Opaque<'js> {
     pub(crate) fn count_class_instance(&self, delta: isize) {
         self.class_instances
             .set(self.class_instances.get().wrapping_add_signed(delta));
+    }
+
+    /// The sources of the runtime (see the field), to change while holding its lock.
+    #[cfg(feature = "image")]
+    pub(crate) fn sources(&self) -> *mut crate::image::RuntimeSources {
+        self.sources.get()
     }
 
     #[cfg(feature = "image")]
