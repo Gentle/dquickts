@@ -441,6 +441,9 @@ struct JSRuntime {
     void *sc_host_opaque;
     /* see JS_SetStripInfo() */
     uint8_t strip_flags;
+    /* see JS_SetSourceInterner() */
+    JSSourceInterner *source_interner;
+    void *source_interner_opaque;
     
     /* Shape hash table */
     int shape_hash_bits;
@@ -850,7 +853,8 @@ typedef struct JSFunctionBytecode {
     uint8_t has_debug : 1;
     uint8_t read_only_bytecode : 1;
     uint8_t is_direct_or_indirect_eval : 1; /* used by JS_GetScriptOrModuleName() */
-    /* XXX: 10 bits available */
+    uint8_t shared_source : 1; /* debug.source is the interner's, not freed */
+    /* XXX: 9 bits available */
     uint8_t *byte_code_buf; /* (self pointer) */
     int byte_code_len;
     JSAtom func_name;
@@ -2801,6 +2805,12 @@ void JS_SetSharedArrayBufferFunctions(JSRuntime *rt,
 void JS_SetStripInfo(JSRuntime *rt, int flags)
 {
     rt->strip_flags = flags;
+}
+
+void JS_SetSourceInterner(JSRuntime *rt, JSSourceInterner *intern, void *opaque)
+{
+    rt->source_interner = intern;
+    rt->source_interner_opaque = opaque;
 }
 
 int JS_GetStripInfo(JSRuntime *rt)
@@ -8621,7 +8631,7 @@ static void compute_bytecode_size(JSFunctionBytecode *b, JSMemoryUsage_helper *h
     }
     if (b->has_debug) {
         js_func_size += sizeof(*b) - offsetof(JSFunctionBytecode, debug);
-        if (b->debug.source) {
+        if (b->debug.source && !b->shared_source) {
             memory_used_count++;
             js_func_size += b->debug.source_len + 1;
         }
@@ -48179,7 +48189,8 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     if (b->has_debug) {
         JS_FreeAtomRT(rt, b->debug.filename);
         js_free_rt(rt, b->debug.pc2line_buf);
-        js_free_rt(rt, b->debug.source);
+        if (!b->shared_source)
+            js_free_rt(rt, b->debug.source);
     }
 
     remove_gc_object(&b->header);
@@ -51184,12 +51195,30 @@ static int JS_ReadFunctionBody(BCReaderState *s, JSFunctionBytecode *b,
         if (bc_get_leb128_int(s, &b->debug.source_len))
             goto fail;
         if (b->debug.source_len) {
+            JSRuntime *rt = ctx->rt;
             bc_read_trace(s, "source: %d bytes\n", b->debug.source_len);
-            b->debug.source = js_mallocz(ctx, b->debug.source_len);
-            if (!b->debug.source)
-                goto fail;
-            if (bc_get_buf(s, (uint8_t *)b->debug.source, b->debug.source_len))
-                goto fail;
+            if (rt->source_interner) {
+                /* the interner's bytes, shared by every runtime (and
+                   heap image copy) reading the same source */
+                if (s->buf_end - s->ptr < b->debug.source_len) {
+                    bc_read_error_end(s);
+                    goto fail;
+                }
+                b->debug.source = (char *)rt->source_interner(rt->source_interner_opaque,
+                                                              (const char *)s->ptr,
+                                                              b->debug.source_len);
+                if (b->debug.source) {
+                    b->shared_source = TRUE;
+                    s->ptr += b->debug.source_len;
+                }
+            }
+            if (!b->shared_source) {
+                b->debug.source = js_mallocz(ctx, b->debug.source_len);
+                if (!b->debug.source)
+                    goto fail;
+                if (bc_get_buf(s, (uint8_t *)b->debug.source, b->debug.source_len))
+                    goto fail;
+            }
         }
         bc_read_trace(s, "}\n");
     }

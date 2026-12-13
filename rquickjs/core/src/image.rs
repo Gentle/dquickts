@@ -259,9 +259,37 @@ pub fn runtime(region: Region) -> Result<AsyncRuntime> {
     let rt = AsyncRuntime::new_with_alloc(region)?;
     // no one else has the lock of a new runtime
     let lock = rt.inner.try_lock().expect("a new runtime is not locked");
-    unsafe { qjs::JS_SetScrubFreed(lock.runtime.rt.as_ptr(), 1) };
+    unsafe {
+        qjs::JS_SetScrubFreed(lock.runtime.rt.as_ptr(), 1);
+        qjs::JS_SetSourceInterner(lock.runtime.rt.as_ptr(), Some(intern_source), ptr::null_mut());
+    }
     drop(lock);
     Ok(rt)
+}
+
+/// The source code of the functions that runtimes for images read from snapshots or bytecode
+/// (see [`runtime`]): one copy of each distinct source for the whole process, kept as long as
+/// it runs. Both runtimes of a capture point to the same bytes, which the image then holds as
+/// they are: its copies share them instead of each carrying a copy in its region.
+static SOURCES: std::sync::Mutex<Option<std::collections::HashSet<Box<[u8]>>>> =
+    std::sync::Mutex::new(None);
+
+unsafe extern "C" fn intern_source(
+    _opaque: *mut core::ffi::c_void,
+    source: *const core::ffi::c_char,
+    len: usize,
+) -> *const core::ffi::c_char {
+    let bytes = unsafe { core::slice::from_raw_parts(source.cast::<u8>(), len) };
+    let mut sources = SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    let sources = sources.get_or_insert_with(Default::default);
+    if let Some(kept) = sources.get(bytes) {
+        return kept.as_ptr().cast();
+    }
+    let kept: Box<[u8]> = bytes.into();
+    // the bytes of a box stay where they are when the set grows
+    let at = kept.as_ptr().cast();
+    sources.insert(kept);
+    at
 }
 
 /// Ends `runtime`, which lives in a [`Region`], without freeing its memory object by object:
@@ -483,6 +511,12 @@ impl HeapImage {
     pub async fn capture(a: ImageSource<'_>, b: ImageSource<'_>) -> Result<HeapImage> {
         let lock_a = a.runtime.inner.lock().await;
         let lock_b = b.runtime.inner.lock().await;
+        // what the copies read later (bytecode, snapshots) they copy, as runtimes do by default:
+        // the process keeps the sources interned for good
+        unsafe {
+            qjs::JS_SetSourceInterner(lock_a.runtime.rt.as_ptr(), None, ptr::null_mut());
+            qjs::JS_SetSourceInterner(lock_b.runtime.rt.as_ptr(), None, ptr::null_mut());
+        }
         let (sa, sb) = unsafe {
             (
                 look(lock_a.runtime.rt.as_ptr())?,
@@ -953,6 +987,83 @@ mod test {
                 out,
                 r#"[[["h",3,true],["",2,false],["k",1,false]],6,20,"object",true,true,1,"","length,name"]"#
             );
+            copy.runtime.run_gc().await;
+        }
+    }
+
+    /// The source code of functions read from bytecode is the process's (see [`runtime`]): an
+    /// image holds a pointer to it, not a copy, and the copies' functions still print it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn copies_share_the_source_code_read_from_bytecode() {
+        let big = alloc::format!("/* {} */", "x".repeat(256 << 10));
+        let image_of = async |filler: &str, slots: [usize; 2]| {
+            let source = alloc::format!(
+                "export function f(a) {{ {filler} return function g(b) {{ return a + b; }}; }}\n"
+            );
+            let bytes: &'static [u8] = {
+                let rt = crate::Runtime::new().unwrap();
+                let ctx = crate::Context::full(&rt).unwrap();
+                let bytes = ctx.with(|ctx| {
+                    crate::Module::declare(ctx, "shared.js", source.clone())
+                        .unwrap()
+                        .write(crate::module::WriteOptions::default())
+                        .unwrap()
+                });
+                // read in place (JS_READ_OBJ_ROM_DATA): the bytecode outlives the copies
+                Box::leak(bytes.into_boxed_slice())
+            };
+            let boot = async |slot| {
+                let rt = runtime(Region::reserve(slot, SIZE).unwrap()).unwrap();
+                let ctx = AsyncContext::full(&rt).await.unwrap();
+                ctx.async_with(async |ctx| {
+                    let (module, promise) =
+                        unsafe { crate::Module::load(ctx.clone(), bytes) }.unwrap().eval().unwrap();
+                    promise.finish::<()>().unwrap();
+                    let f: crate::Function = module.get("f").unwrap();
+                    ctx.globals().set("f", f).unwrap();
+                })
+                .await;
+                rt.run_gc().await;
+                (rt, ctx)
+            };
+            let (rt_a, ctx_a) = boot(slots[0]).await;
+            let (rt_b, ctx_b) = boot(slots[1]).await;
+            let image = HeapImage::capture(
+                ImageSource { runtime: &rt_a, contexts: core::slice::from_ref(&ctx_a), roots: &[] },
+                ImageSource { runtime: &rt_b, contexts: core::slice::from_ref(&ctx_b), roots: &[] },
+            )
+            .await
+            .unwrap();
+            drop((ctx_a, ctx_b, rt_a, rt_b));
+            (image, source)
+        };
+        let (small, _) = image_of("", [160, 161]).await;
+        let (image, source) = image_of(&big, [162, 163]).await;
+        assert!(
+            image.copied() < small.copied() + (16 << 10),
+            "{} bytes copied with the large source, {} without",
+            image.copied(),
+            small.copied()
+        );
+        for slot in [164, 165] {
+            let copy = image.instantiate(Region::reserve(slot, SIZE).unwrap()).await.unwrap();
+            let ctx = copy.contexts.into_iter().next().unwrap();
+            let (printed, inner, sum) = ctx
+                .async_with(async |ctx| {
+                    let all: crate::Array = ctx
+                        .eval("[f.toString(), f(1).toString(), f(1)(2)]")
+                        .catch(&ctx)
+                        .unwrap();
+                    (
+                        all.get::<alloc::string::String>(0).unwrap(),
+                        all.get::<alloc::string::String>(1).unwrap(),
+                        all.get::<i32>(2).unwrap(),
+                    )
+                })
+                .await;
+            assert_eq!(printed, source.trim_end().trim_start_matches("export "));
+            assert_eq!(inner, "function g(b) { return a + b; }");
+            assert_eq!(sum, 3);
             copy.runtime.run_gc().await;
         }
     }
